@@ -1,23 +1,51 @@
 -- S1 U7 bLSAG zk ops (restrict-lang a0f4784 examples/zk.lang lines 8-16; values from test/eval/expect.txt lines 122-127).
 -- restrict tests the At forms only in examples/restrict.lang (sigD to l7Verifies, U7b); these rows use a literal ring.
-def g : Prod U256 U256 := pair 1u 2u
+-- S2 U3: a ring is a List G1, zkSignAt gives an Option, and no case traps.
+def g : G1 := g1Gen
 def k0 : U256 := zkKey 0
 def k1 : U256 := zkKey 1
 def k2 : U256 := zkKey 2
-def p0 : Prod U256 U256 := ecMul g k0
-def p1 : Prod U256 U256 := ecMul g k1
-def p2 : Prod U256 U256 := ecMul g k2
+def p0 : G1 := ecMul g k0
+def p1 : G1 := ecMul g k1
+def p2 : G1 := ecMul g k2
+def xy : G1 -> Prod U256 U256 := fun (q : G1) => pair (g1X q) (g1Y q)
+def inf : G1 := ecMul g 0u
+def unsig : Option (List U256) -> List U256 := fun (o : Option (List U256)) => option nil (fun (s : List U256) => s) o
 def k0Row : Eq U256 k0 15083935376438658469273337099243728651644835498562697954037268925123139172862u := refl
 def k1Row : Eq U256 k1 1689986740603048180767712434556777272610696992813169008045352595718737410640u := refl
 def k2Row : Eq U256 k2 9164318949849171497250571870979521311949336642794713248783618994817639871809u := refl
-def p0Row : Eq (Prod U256 U256) p0 (pair 3158628130809131474089875976652879399357254575535880020658385832492965979946u 9002457540433470152490850659345107267983836540995114289001868327279787047667u) := refl
-def p1Row : Eq (Prod U256 U256) p1 (pair 21576012433999932920735124394921461927089194087037988485273198605798414207857u 16628399031297167549133710224180735038020239690938175651395637673254031640298u) := refl
-def p2Row : Eq (Prod U256 U256) p2 (pair 4511345014148855701978391702360003017939601606553168540311183374506603172252u 2508286508073671329325533888106374632645724638115976139622841388553619003967u) := refl
-def ring2 : List (Prod U256 U256) := cons p0 (cons p1 nil)
-def sigA : List U256 := zkSignAt ring2 k0 7u 9u
+def p0Row : Eq (Prod U256 U256) (xy p0) (pair 3158628130809131474089875976652879399357254575535880020658385832492965979946u 9002457540433470152490850659345107267983836540995114289001868327279787047667u) := refl
+def p1Row : Eq (Prod U256 U256) (xy p1) (pair 21576012433999932920735124394921461927089194087037988485273198605798414207857u 16628399031297167549133710224180735038020239690938175651395637673254031640298u) := refl
+def p2Row : Eq (Prod U256 U256) (xy p2) (pair 4511345014148855701978391702360003017939601606553168540311183374506603172252u 2508286508073671329325533888106374632645724638115976139622841388553619003967u) := refl
+def ring2 : List G1 := cons p0 (cons p1 nil)
+def sigA : List U256 := unsig (zkSignAt ring2 k0 7u 9u)
 def okA : Eq Flag (zkVerifyAt ring2 7u 9u sigA) flagYes := refl
 def msgA : Eq Flag (zkVerifyAt ring2 7u 8u sigA) flagNo := refl
 def ctxA : Eq Flag (zkVerifyAt ring2 6u 9u sigA) flagNo := refl
 def swapA : Eq Flag (zkVerifyAt (cons p1 (cons p0 nil)) 7u 9u sigA) flagNo := refl
 def shortA : Eq Flag (zkVerifyAt ring2 7u 9u (cons 1u nil)) flagNo := refl
-def hpOn : Eq (Prod U256 U256) (ecAdd (zkHpAt p0 7u) (pair 0u 0u)) (zkHpAt p0 7u) := refl
+def hpOn : Eq G1 (ecAdd (zkHpAt p0 7u) inf) (zkHpAt p0 7u) := refl
+
+-- S2 U3: the S1 trap cases give none or flagNo. k2 is not in ring2.
+def signOut : Eq (Option (List U256)) (zkSignAt ring2 k2 7u 9u) none := refl
+def signEmpty : Eq (Option (List U256)) (zkSignAt nil k0 7u 9u) none := refl
+def verifyEmpty : Eq Flag (zkVerifyAt nil 7u 9u sigA) flagNo := refl
+
+-- c1A, s0A and s1A are the first three words of sigA (pre-U3 output, blsag.c does not change in U3).
+def c1A : U256 := 111250360150367192514524703725406964096579597928314894319065368664538860152213u
+def s0A : U256 := 487876388501998621893398799031344768515190377771037860356983027123819003245u
+def s1A : U256 := 12622430258850586965072860185789896548722074639506091357067284564128291044078u
+-- The key image (1, 1) is off the curve: flagNo (the BLSAG TRAP verdict). With an open w the call unrolls; it must check.
+def badImg : Eq Flag (zkVerifyAt ring2 7u 9u (cons c1A (cons s0A (cons s1A (cons 1u (cons 1u nil)))))) flagNo := refl
+def badImgOpen : U256 -> Flag := fun (w : U256) => zkVerifyAt ring2 w 9u (cons c1A (cons s0A (cons s1A (cons 1u (cons 1u nil)))))
+
+-- Instantiating a type that mentions an open image checks the image first.
+def sigWithX : U256 -> List U256 := fun x => cons c1A (cons s0A (cons s1A (cons x (cons 1u nil))))
+def verdictWithX : U256 -> Flag := fun x => zkVerifyAt ring2 7u 9u (sigWithX x)
+def sameVerdict : (x : U256) -> Eq Flag (verdictWithX x) (verdictWithX x) := fun x => refl
+def rejectsImage : Eq Flag flagNo flagNo := (fun (x : U256) => sameVerdict x) 1u
+
+-- Finding 11, guest part: the key image of sigA from a second path (ecMul and zkHpAt), not from blsag_sign_at.
+-- The chain c_1, s_i has no independent oracle yet (it needs a keccak oracle).
+def imgA : G1 := ecMul (zkHpAt p0 7u) k0
+def sigOracle : Eq (List U256) sigA (cons c1A (cons s0A (cons s1A (cons (g1X imgA) (cons (g1Y imgA) nil))))) := refl

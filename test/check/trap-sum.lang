@@ -1,0 +1,5 @@
+-- S2 U5: the trapSum test of test/r1/spine-trap.lang (helpers: upFrom).
+-- Its first open obligation is a REFUSE_TRAP refusal.
+-- upFrom stands in for upTrap here: upTrap refuses first.
+def upFrom : (n : Nat) -> List Nat := fun (n : Nat) => unfold (fun (k : Nat) => some (pair k (flagIf (natAddOk k 1) (natAdd k 1) 0))) n 1
+def trapSum : (n : Nat) -> Nat := fun (n : Nat) => fold (fun (x : Nat) (acc : Nat) => natAdd x acc) 0 (upFrom n)

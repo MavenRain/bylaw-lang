@@ -1,0 +1,5 @@
+-- S2 U5: the filterTrap test of test/r1/spine-trap.lang (helpers: upFrom).
+-- Its first open obligation is a REFUSE_TRAP refusal.
+def upFrom : (n : Nat) -> List Nat := fun (n : Nat) => unfold (fun (k : Nat) => some (pair k (flagIf (natAddOk k 1) (natAdd k 1) 0))) n 1
+-- The test of item 3 traps.
+def filterTrap : (n : Nat) -> Nat := fun (n : Nat) => fold (fun (x : Nat) (acc : Nat) => natAdd x acc) 0 (filter (fun (x : Nat) => flagIf (natEq x 3) (natEq (natAdd 18446744073709551615 1) 0) (natLe x 5)) (upFrom n))

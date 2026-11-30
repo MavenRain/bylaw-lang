@@ -1,0 +1,3 @@
+-- S2 U5: the addPrice test of test/r1/entries-trap.lang.
+-- Its first open obligation is a REFUSE_TRAP refusal.
+def addPrice : (a : Nat) -> (b : Nat) -> Nat := fun (a : Nat) (b : Nat) => natAdd a b

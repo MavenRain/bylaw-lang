@@ -1,0 +1,7 @@
+-- These operations disappear from the normal forms of the declared types.
+event Counted (countedAmount : (fun (n : Nat) => Nat) (natAdd 18446744073709551615 1))
+state State := makeState (amount : (fun (n : Nat) => Nat) (natMul 18446744073709551615 2))
+def erased : Eq Nat (natAdd 18446744073709551615 1) (natMul 18446744073709551615 2) := refl
+def annotated : Eq Nat 1 1 -> Unit :=
+  fun (p : Eq Nat ((fun (n : Nat) => natAdd n 1) 0) 1) => unit
+def inferred : Unit := (fun (p : Eq Nat ((fun (n : Nat) => natAdd n 1) 0) 1) => unit) refl

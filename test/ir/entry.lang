@@ -1,0 +1,5 @@
+-- The check accepts this program, but the entry scrutinee depends on n, so
+-- an Entry value must exist at run time. `langc ir` must refuse it with
+-- REFUSE_ENTRY (the entry ABI comes in S4).
+def entryOf : (n : Nat) -> Nat := fun (n : Nat) =>
+  entry (fun (x : Nat) => x) (fun (c : Nat) => c) (fun (c : Nat) => c) (flagIf (natAddOk n 1) (ok n) (refused 2))

@@ -1,0 +1,2 @@
+-- S2 U3: a pair of words is not a G1; only g1Of makes one.
+def f : G1 := pair 1u 2u

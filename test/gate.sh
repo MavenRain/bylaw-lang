@@ -46,9 +46,27 @@ if ! rg -q -F 'the left side normalizes to 1201, the right side normalizes to 12
   fail=$((fail + 1))
 fi
 
+# S2 U6: an event name, an event field and the elim scrutinee have their own text.
+build/langc check test/check/event-def.lang 2>"$tmp/err" >/dev/null || true
+if ! rg -q -F 'Opened is an event (rule R4)' "$tmp/err"; then
+  echo "FAIL event-def.lang: the message does not name the event"
+  fail=$((fail + 1))
+fi
+
+build/langc check test/check/event-field-def.lang 2>"$tmp/err" >/dev/null || true
+if ! rg -q -F 'movedTo is an event field (rule R4)' "$tmp/err"; then
+  echo "FAIL event-field-def.lang: the message does not name the event field"
+  fail=$((fail + 1))
+fi
+
+build/langc check test/check/elim-motive-dom.lang 2>"$tmp/err" >/dev/null || true
+if ! rg -q -F 'expected a term of type Sum Unit Unit, found a term of type Unit' "$tmp/err"; then
+  echo "FAIL elim-motive-dom.lang: the message does not name the scrutinee type"
+  fail=$((fail + 1))
+fi
+
 # Each line of test/eval/expect.txt is `FILE NAME [ARGS] => OUTPUT`. `langc eval`
-# must exit 0 and print OUTPUT. A trap also prints `langc: EVAL_OVERFLOW: NAME: ...`
-# on stderr.
+# must exit 0 and print OUTPUT with no diagnostic.
 evals=0
 while IFS= read -r line; do
   want=${line#* => }
@@ -59,15 +77,40 @@ while IFS= read -r line; do
   status=0
   got=$(build/langc eval "examples/$file.lang" "$name" "$@" 2>"$tmp/err") || status=$?
   first=$(head -n 1 "$tmp/err")
-  want_err=""
-  [ "$want" = "trap" ] && want_err="langc: EVAL_OVERFLOW: $name: "
   evals=$((evals + 1))
-  case "$status|$got|$first" in
-    "0|$want|$want_err"*) ;;
-    *) echo "FAIL eval $file $name: want $want, got exit $status: $got $first"; fail=$((fail + 1)) ;;
-  esac
+  if [ "$status" -ne 0 ] || [ "$got" != "$want" ] || [ -s "$tmp/err" ]; then
+    echo "FAIL eval $file $name: want $want, got exit $status: $got $first"
+    fail=$((fail + 1))
+  fi
 done <test/eval/expect.txt
 echo "evals: $evals checked"
+
+# S2 U1b: each line of test/r1/expect.txt is `FILE: DEF: OP: open: HINT`.
+# `langc obligations test/r1/FILE` must exit 0 and print the lines of FILE
+# without the `FILE: ` prefix, in order (no line: an empty report).
+obls=0
+for file in test/r1/*.lang; do
+  base=${file##*/}
+  awk -v p="$base: " 'index($0, p) == 1 { print substr($0, length(p) + 1) }' test/r1/expect.txt >"$tmp/obl-want"
+  status=0
+  build/langc obligations "$file" >"$tmp/obl-got" 2>"$tmp/err" || status=$?
+  obls=$((obls + 1))
+  if [ "$status" -ne 0 ] || ! cmp -s "$tmp/obl-want" "$tmp/obl-got"; then
+    echo "FAIL obligations $base: exit $status"
+    diff "$tmp/obl-want" "$tmp/obl-got" || true
+    fail=$((fail + 1))
+  fi
+  if [ -s "$tmp/obl-want" ]; then
+    status=0
+    build/langc check "$file" >/dev/null 2>"$tmp/err" || status=$?
+    first=$(head -n 1 "$tmp/obl-want")
+    if [ "$status" -ne 1 ] || [ "$(head -n 1 "$tmp/err")" != "langc: REFUSE_TRAP: $first" ]; then
+      echo "FAIL check $base: want REFUSE_TRAP for $first, got exit $status: $(head -n 1 "$tmp/err")"
+      fail=$((fail + 1))
+    fi
+  fi
+done
+echo "obligations: $obls files checked"
 
 # The restrict-lang verdicts (docs/PLAN.md section 7, S1 units). The copies stay
 # out of examples/, because the IR and Wasm loops refuse them before S3. Each
@@ -95,11 +138,7 @@ while IFS= read -r line; do
   got=$(build/langc eval "test/restrict/$file.lang" "$name" "$@" 2>"$tmp/err") || status=$?
   first=$(head -n 1 "$tmp/err")
   diag_ok=0
-  if [ "$want" = "trap" ]; then
-    case "$first" in
-      "langc: EVAL_OVERFLOW: $name: "*) diag_ok=1 ;;
-    esac
-  elif [ ! -s "$tmp/err" ]; then
+  if [ ! -s "$tmp/err" ]; then
     diag_ok=1
   fi
   revals=$((revals + 1))
@@ -159,16 +198,16 @@ esac
 got=$(build/langc eval test/ir/lazy.lang lazy 3 2>&1) || true
 [ "$got" = "3" ] || { echo "FAIL lazy.lang: want 3, got $got"; fail=$((fail + 1)); }
 build/langc ir test/ir/lazy.lang > /dev/null || { echo "FAIL lazy.lang: ir"; fail=$((fail + 1)); }
-for want in "foldOnes 3:6" "mapUp 3:18" "bindUp 3:36" "filterUp 5:3" "trapHead 5:1" "trapSum 5:trap" "trapSum 2:3" \
-  "filterTrap 2:3" "filterTrap 5:trap" "bindTrap 5:1" "stackSum 3:15" "stackTrap 0:7" "stackTrap 2:5"; do
+for want in "foldOnes 3:6" "mapUp 3:18" "bindUp 3:36" "filterUp 5:3" "stackSum 3:15" \
+  "shortHead 5:1" "shortSum 5:3" "shortSum 2:3" "filterSkip 2:3" "filterSkip 5:12" \
+  "bindSkip 5:1" "stackTop 0:7" "stackTop 2:5"; do
   call=${want%%:*}
-  got=$(build/langc eval test/ir/spine.lang ${call% *} ${call#* } 2>"$tmp/err") || true
-  want_err=""
-  [ "${want#*:}" = "trap" ] && want_err="langc: EVAL_OVERFLOW: ${call% *}: "
-  case "$got|$(head -n 1 "$tmp/err")" in
-    "${want#*:}|$want_err"*) ;;
-    *) echo "FAIL spine.lang $call: want ${want#*:}, got $got"; fail=$((fail + 1)) ;;
-  esac
+  status=0
+  got=$(build/langc eval test/ir/spine.lang ${call% *} ${call#* } 2>"$tmp/err") || status=$?
+  if [ "$status" -ne 0 ] || [ "$got" != "${want#*:}" ] || [ -s "$tmp/err" ]; then
+    echo "FAIL spine.lang $call: want ${want#*:}, got exit $status: $got $(head -n 1 "$tmp/err")"
+    fail=$((fail + 1))
+  fi
 done
 build/langc ir test/ir/spine.lang > /dev/null || { echo "FAIL spine.lang: ir"; fail=$((fail + 1)); }
 status=0
@@ -180,10 +219,19 @@ case "$status:$first" in
   "1:langc: REFUSE_RUNTIME_TREE: "*) ;;
   *) echo "FAIL tree.lang: want exit 1 and REFUSE_RUNTIME_TREE, got exit $status: $first"; fail=$((fail + 1)) ;;
 esac
+status=0
+build/langc check test/ir/entry.lang > /dev/null || status=$?
+[ "$status" -eq 0 ] || { echo "FAIL entry.lang: check exit $status"; fail=$((fail + 1)); }
+status=0
+first=$(build/langc ir test/ir/entry.lang 2>&1 > /dev/null) || status=$?
+case "$status:$first" in
+  "1:langc: REFUSE_ENTRY: "*) ;;
+  *) echo "FAIL entry.lang: want exit 1 and REFUSE_ENTRY, got exit $status: $first"; fail=$((fail + 1)) ;;
+esac
 
 # The Wasm target: each module builds and is valid. Then the differential: on
 # the grid of test/grid.awk, node and `langc eval` give the same result for
-# each entry (trap == trap). The stderr of eval is not merged into stdout.
+# each entry. The stderr of eval is not merged into stdout.
 wasms=0
 cases=0
 mismatches=0

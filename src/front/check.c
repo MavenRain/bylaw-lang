@@ -79,7 +79,9 @@ typedef enum {
   RULE_FLAG_IF,
   RULE_KMAP,
   RULE_KMAP_GET,
-  RULE_KMAP_SET
+  RULE_KMAP_SET,
+  RULE_CODE,
+  RULE_ENTRY
 } Rule;
 
 typedef struct {
@@ -95,6 +97,7 @@ static const Builtin BUILTINS[] = {
   {"Nat", 0, RULE_TYPE0, OP_NAT, OP_NAT, 0},
   {"Flag", 0, RULE_TYPE0, OP_FLAG, OP_NAT, 0},
   {"U256", 0, RULE_TYPE0, OP_U256, OP_NAT, 0},
+  {"G1", 0, RULE_TYPE0, OP_G1, OP_NAT, 0},
   {"Addr", 0, RULE_TYPE0, OP_ADDR, OP_NAT, 0},
   {"Unit", 0, RULE_TYPE0, OP_UNIT, OP_NAT, 0},
   {"Prod", 2, RULE_TYPE2, OP_PROD, OP_NAT, 0},
@@ -120,6 +123,11 @@ static const Builtin BUILTINS[] = {
   {"payload", 1, RULE_SIGMA_PART, OP_PAYLOAD, OP_NAT, 1},
   {"either", 3, RULE_EITHER, OP_EITHER, OP_SUM, 0},
   {"option", 3, RULE_OPTION, OP_OPTION_ELIM, OP_OPTION, 0},
+  {"Entry", 1, RULE_TYPE1, OP_ENTRY, OP_NAT, 0},
+  {"ok", 1, RULE_SOME, OP_OK, OP_ENTRY, 0},
+  {"refused", 1, RULE_CODE, OP_REFUSED, OP_ENTRY, 0},
+  {"underfunded", 1, RULE_CODE, OP_UNDERFUNDED, OP_ENTRY, 0},
+  {"entry", 4, RULE_ENTRY, OP_ENTRY_ELIM, OP_ENTRY, 0},
   {"elim", 3, RULE_ELIM, OP_ELIM, OP_SUM, 0},
   {"pure", 1, RULE_PURE, OP_PURE, OP_NAT, 0},
   {"map", 2, RULE_MAP, OP_MAP, OP_NAT, 0},
@@ -136,22 +144,30 @@ static const Builtin BUILTINS[] = {
   {"natMul", 2, RULE_NAT2, OP_NAT_MUL, OP_NAT, 0},
   {"natEq", 2, RULE_NAT2, OP_NAT_EQ, OP_FLAG, 0},
   {"natLe", 2, RULE_NAT2, OP_NAT_LE, OP_FLAG, 0},
+  {"natAddOk", 2, RULE_NAT2, OP_NAT_ADD_OK, OP_FLAG, 0},
+  {"natMulOk", 2, RULE_NAT2, OP_NAT_MUL_OK, OP_FLAG, 0},
   {"flagIf", 3, RULE_FLAG_IF, OP_FLAG_IF, OP_FLAG, 0},
   {"u256Add", 2, RULE_U256_2, OP_U256_ADD, OP_U256, 0},
   {"u256Sub", 2, RULE_U256_2, OP_U256_SUB, OP_U256, 0},
   {"u256Le", 2, RULE_U256_2, OP_U256_LE, OP_FLAG, 0},
   {"u256Eq", 2, RULE_U256_2, OP_U256_EQ, OP_FLAG, 0},
+  {"u256AddOk", 2, RULE_U256_2, OP_U256_ADD_OK, OP_FLAG, 0},
+  {"u256MulOk", 2, RULE_U256_2, OP_U256_MUL_OK, OP_FLAG, 0},
   {"toU256", 1, RULE_TO_U256, OP_TO_U256, OP_U256, 0},
   {"toNat", 1, RULE_U256_2, OP_TO_NAT, OP_NAT, 0},
   {"addrEq", 2, RULE_ADDR2, OP_ADDR_EQ, OP_FLAG, 0},
   {"addrToU256", 1, RULE_ADDR2, OP_ADDR_TO_U256, OP_U256, 0},
   {"hash", 2, RULE_U256_2, OP_HASH, OP_U256, 0},
-  {"ecAdd", 2, RULE_FIXED, OP_EC_ADD, OP_PROD, 0},
-  {"ecMul", 2, RULE_FIXED, OP_EC_MUL, OP_PROD, 0},
+  {"ecAdd", 2, RULE_FIXED, OP_EC_ADD, OP_G1, 0},
+  {"ecMul", 2, RULE_FIXED, OP_EC_MUL, OP_G1, 0},
   {"zkKey", 1, RULE_FIXED, OP_ZK_KEY, OP_U256, 0},
-  {"zkHpAt", 2, RULE_FIXED, OP_ZK_HP_AT, OP_PROD, 0},
-  {"zkSignAt", 4, RULE_FIXED, OP_ZK_SIGN_AT, OP_LIST, 0},
+  {"zkHpAt", 2, RULE_FIXED, OP_ZK_HP_AT, OP_G1, 0},
+  {"zkSignAt", 4, RULE_FIXED, OP_ZK_SIGN_AT, OP_OPTION, 0},
   {"zkVerifyAt", 4, RULE_FIXED, OP_ZK_VERIFY_AT, OP_FLAG, 0},
+  {"g1Of", 2, RULE_FIXED, OP_G1_OF, OP_OPTION, 0},
+  {"g1X", 1, RULE_FIXED, OP_G1_X, OP_U256, 0},
+  {"g1Y", 1, RULE_FIXED, OP_G1_Y, OP_U256, 0},
+  {"g1Gen", 0, RULE_FIXED, OP_G1_GEN, OP_G1, 0},
   {"Map", 2, RULE_KMAP, OP_KMAP, OP_NAT, 0},
   {"mapEmpty", 0, RULE_EMPTY, OP_KMAP_OF, OP_KMAP, 0},
   {"mapGet", 2, RULE_KMAP_GET, OP_KMAP_GET, OP_KMAP, 0},
@@ -561,12 +577,24 @@ static const Core *rule_empty(Call *k) {
   return op3(k->c, k->b->op, 0, 0, NULL, NULL, NULL);
 }
 
+/* some x, ok x: the row gives the type former (result) and the constructor (op). */
 static const Core *rule_some(Call *k) {
   Checker *c = k->c;
-  const Value *a = val_is(k->hint, OP_OPTION) ? k->hint->args[0] : NULL;
+  const Value *a = val_is(k->hint, k->b->result) ? k->hint->args[0] : NULL;
   const Core *x = a != NULL ? check(c, k->args[0], a) : infer(c, k->args[0], &a);
-  k->type = tyop(c, OP_OPTION, 1, a, NULL, NULL);
-  return op3(c, OP_SOME, 0, 1, x, NULL, NULL);
+  k->type = tyop(c, k->b->result, 1, a, NULL, NULL);
+  return op3(c, k->b->op, 0, 1, x, NULL, NULL);
+}
+
+/* refused n, underfunded n: the hint must give Entry A, as for none. */
+static const Core *rule_code(Call *k) {
+  Checker *c = k->c;
+  const Core *n;
+  if (!val_is(k->hint, OP_ENTRY))
+    return need_type(k, "Entry A");
+  n = check(c, k->args[0], nat_type(c));
+  k->type = k->hint;
+  return op3(c, k->b->op, 0, 1, n, NULL, NULL);
 }
 
 static const Core *rule_cons(Call *k) {
@@ -665,6 +693,26 @@ static const Core *rule_option(Call *k) {
   return op3(c, OP_OPTION_ELIM, 0, 3, z, f, o);
 }
 
+/* entry f r u e */
+static const Core *rule_entry(Call *k) {
+  Checker *c = k->c;
+  const Value *et = NULL;
+  const Value *res = NULL;
+  const Core *args[4] = {NULL, NULL, NULL, NULL};
+  args[3] = infer(c, k->args[3], &et);
+  if (args[3] == NULL)
+    return NULL;
+  if (!val_is(et, OP_ENTRY))
+    return nul(FAIL(c, "TYPE_MISMATCH", "entry needs a value of type Entry A, found a term of type %s", show(c, et)));
+  args[0] = fn_into(c, k->args[0], et->args[0], k->hint, &res);
+  args[1] = args[0] == NULL ? NULL : check(c, k->args[1], val_arrow(c->m, nat_type(c), res));
+  args[2] = args[1] == NULL ? NULL : check(c, k->args[2], val_arrow(c->m, nat_type(c), res));
+  if (args[2] == NULL)
+    return NULL;
+  k->type = res;
+  return core_op(c, OP_ENTRY_ELIM, 0, 0, args, 4);
+}
+
 /* bylaw-lang S1 U4a (restrict-lang S4): the type of case I of elim with
    the motive PV on a value of type ST: (a : A) -> P (inl a),
    (b : B) -> P (inr b), or P unit. */
@@ -741,8 +789,13 @@ static const Core *rule_elim(Call *k) {
   if (d != 0u || (!val_is(st, OP_SUM) && !val_is(st, OP_UNIT)))
     return nul(FAIL(c, "TYPE_MISMATCH", "elim needs a motive on Sum A B or Unit, found a motive of type %s", show(c, pt)));
   want = val_is(st, OP_SUM) ? 2u : 1u;
-  if (k->argc < want + 2u)
-    return nul(FAIL(c, "TYPE_MISMATCH", "elim on %s needs a motive, %u cases and a scrutinee", show(c, st), want));
+  if (k->argc < want + 2u) {
+    /* S2 U6 R2: with too few arguments no extra one follows the scrutinee,
+       so the last argument is the scrutinee; its type fault comes first. */
+    if (k->argc >= 2u && check(c, k->args[k->argc - 1u], st) == NULL)
+      return NULL;
+    return nul(FAIL(c, "TYPE_MISMATCH", "elim: the motive is on %s, so it needs %u cases before the scrutinee; found %u", show(c, st), want, k->argc >= 2u ? k->argc - 2u : 0u));
+  }
   s = check(c, k->args[want + 1u], st);
   if (s == NULL)
     return NULL;
@@ -993,29 +1046,36 @@ static const Core *rule_nat2(Call *k) {
   return op3(c, k->b->op, 0, 2, x, y, NULL);
 }
 
-/* ecAdd and ecMul (U6) and zkKey, zkHpAt, zkSignAt and zkVerifyAt (U7;
-   restrict-lang rule_fixed, S2 R17 and S8 B2a): fixed signatures over U256,
-   Nat, G1 = Prod U256 U256, a ring List G1 and a word list List U256. The
-   result is the row result; OP_PROD in the row means G1 and OP_LIST means
-   List U256. */
+/* ecAdd and ecMul (U6), zkKey, zkHpAt, zkSignAt and zkVerifyAt (U7;
+   restrict-lang rule_fixed, S2 R17 and S8 B2a) and g1Of, g1X, g1Y and g1Gen
+   (S2 U3): fixed signatures over U256, Nat, the base type G1, a ring List
+   G1 and a word list List U256. The result type is the res column. */
 static const Core *rule_fixed(Call *k) {
-  enum { SHAPE_U256, SHAPE_G1, SHAPE_NAT, SHAPE_RING, SHAPE_WORDS, ROW_COUNT = 6 };
+  enum { SHAPE_U256, SHAPE_G1, SHAPE_NAT, SHAPE_RING, SHAPE_WORDS, SHAPE_OPT_G1, SHAPE_OPT_WORDS, SHAPE_FLAG, SHAPE_COUNT };
+  enum { ROW_COUNT = 10 };
   static const struct {
     Op op;
     unsigned char arg[4];
+    unsigned char res;
   } ROWS[ROW_COUNT] = {
-    {OP_EC_ADD, {SHAPE_G1, SHAPE_G1, SHAPE_U256, SHAPE_U256}},
-    {OP_EC_MUL, {SHAPE_G1, SHAPE_U256, SHAPE_U256, SHAPE_U256}},
-    {OP_ZK_KEY, {SHAPE_NAT, SHAPE_U256, SHAPE_U256, SHAPE_U256}},
-    {OP_ZK_HP_AT, {SHAPE_G1, SHAPE_U256, SHAPE_U256, SHAPE_U256}},
-    {OP_ZK_SIGN_AT, {SHAPE_RING, SHAPE_U256, SHAPE_U256, SHAPE_U256}},
-    {OP_ZK_VERIFY_AT, {SHAPE_RING, SHAPE_U256, SHAPE_U256, SHAPE_WORDS}},
+    {OP_EC_ADD, {SHAPE_G1, SHAPE_G1, SHAPE_U256, SHAPE_U256}, SHAPE_G1},
+    {OP_EC_MUL, {SHAPE_G1, SHAPE_U256, SHAPE_U256, SHAPE_U256}, SHAPE_G1},
+    {OP_ZK_KEY, {SHAPE_NAT, SHAPE_U256, SHAPE_U256, SHAPE_U256}, SHAPE_U256},
+    {OP_ZK_HP_AT, {SHAPE_G1, SHAPE_U256, SHAPE_U256, SHAPE_U256}, SHAPE_G1},
+    {OP_ZK_SIGN_AT, {SHAPE_RING, SHAPE_U256, SHAPE_U256, SHAPE_U256}, SHAPE_OPT_WORDS},
+    {OP_ZK_VERIFY_AT, {SHAPE_RING, SHAPE_U256, SHAPE_U256, SHAPE_WORDS}, SHAPE_FLAG},
+    {OP_G1_OF, {SHAPE_U256, SHAPE_U256, SHAPE_U256, SHAPE_U256}, SHAPE_OPT_G1},
+    {OP_G1_X, {SHAPE_G1, SHAPE_U256, SHAPE_U256, SHAPE_U256}, SHAPE_U256},
+    {OP_G1_Y, {SHAPE_G1, SHAPE_U256, SHAPE_U256, SHAPE_U256}, SHAPE_U256},
+    {OP_G1_GEN, {SHAPE_U256, SHAPE_U256, SHAPE_U256, SHAPE_U256}, SHAPE_G1},
   };
   Checker *c = k->c;
   const Value *u = tyop(c, OP_U256, 0, NULL, NULL, NULL);
-  const Value *g1 = tyop(c, OP_PROD, 2, u, u, NULL);
+  const Value *g1 = tyop(c, OP_G1, 0, NULL, NULL, NULL);
   const Value *words = tyop(c, OP_LIST, 1, u, NULL, NULL);
-  const Value *shape[5] = {u, g1, nat_type(c), tyop(c, OP_LIST, 1, g1, NULL, NULL), words};
+  const Value *shape[SHAPE_COUNT] = {u, g1, nat_type(c), tyop(c, OP_LIST, 1, g1, NULL, NULL), words,
+                                     tyop(c, OP_OPTION, 1, g1, NULL, NULL), tyop(c, OP_OPTION, 1, words, NULL, NULL),
+                                     tyop(c, OP_FLAG, 0, NULL, NULL, NULL)};
   const Core *args[4] = {NULL, NULL, NULL, NULL};
   uint32_t row = 0;
   while (row < ROW_COUNT && ROWS[row].op != k->b->op)
@@ -1027,7 +1087,7 @@ static const Core *rule_fixed(Call *k) {
     if (args[i] == NULL)
       return NULL;
   }
-  k->type = k->b->result == OP_PROD ? g1 : k->b->result == OP_LIST ? words : tyop(c, k->b->result, 0, NULL, NULL, NULL);
+  k->type = shape[ROWS[row].res];
   return core_op(c, k->b->op, 0, 0, args, k->b->arity);
 }
 
@@ -1167,6 +1227,10 @@ static const Core *rule(Call *k) {
     return kmap_access(k, 0);
   case RULE_KMAP_SET:
     return kmap_access(k, 1);
+  case RULE_CODE:
+    return rule_code(k);
+  case RULE_ENTRY:
+    return rule_entry(k);
   }
   return NULL;
 }
@@ -1463,44 +1527,53 @@ static const Core *elab_spine(Checker *c, const Term *t, const Value *hint, cons
   return h.kind == HEAD_TERM ? apply_term(c, head, args, argc, hint, type) : apply_known(c, t, &h, args, argc, hint, type);
 }
 
-static int annotation_ok(Checker *c, const Term *ann, const Value *dom) {
+static const Core *check_annotation(Checker *c, const Term *ann, const Value *dom) {
   uint64_t level = 0;
-  const Value *v = here(c, check_type(c, ann, &level));
+  const Core *type = check_type(c, ann, &level);
+  const Value *v = here(c, type);
   if (v == NULL)
-    return 0;
-  return conv_values(c->m, c->level, v, dom) ? 1 : FAIL(c, "TYPE_MISMATCH", "the binder type %s differs from the expected type %s", show(c, v), show(c, dom));
+    return NULL;
+  if (!conv_values(c->m, c->level, v, dom))
+    return nul(FAIL(c, "TYPE_MISMATCH", "the binder type %s differs from the expected type %s", show(c, v), show(c, dom)));
+  return type;
 }
 
 static const Core *check_lam(Checker *c, const Term *t, const Value *hint, const Value **type) {
+  const Core *ann = NULL;
   const Core *body;
   if (hint->kind != VAL_PI)
     return nul(FAIL(c, "TYPE_MISMATCH", "a function is not a term of type %s", show(c, hint)));
-  if (t->left != NULL && !annotation_ok(c, t->left, hint->dom))
-    return NULL;
+  if (t->left != NULL) {
+    ann = check_annotation(c, t->left, hint->dom);
+    if (ann == NULL)
+      return NULL;
+  }
   if (!push(c, t->name, hint->dom))
     return NULL;
   body = check(c, t->right, closure_apply(c->m, hint, c->env->value));
   pop(c);
   *type = hint;
-  return core_bind(c, CORE_LAM, t->name, NULL, body);
+  return core_bind(c, CORE_LAM, t->name, ann, body);
 }
 
 static const Core *infer_lam(Checker *c, const Term *t, const Value **type) {
   uint64_t level = 0;
+  const Core *ann;
   const Value *dom;
   const Value *bt = NULL;
   const Core *body;
   const Core *quoted;
   if (t->left == NULL)
     return nul(FAIL(c, "TYPE_INFER", "fun %s => ... needs a binder type here", t->name));
-  dom = here(c, check_type(c, t->left, &level));
+  ann = check_type(c, t->left, &level);
+  dom = here(c, ann);
   if (!push(c, t->name, dom))
     return NULL;
   body = infer(c, t->right, &bt);
   quoted = body == NULL ? NULL : quote_value(c->m, c->level, bt);
   pop(c);
   *type = val_closure(c->m, VAL_PI, t->name, dom, c->env, quoted);
-  return core_bind(c, CORE_LAM, t->name, NULL, body);
+  return core_bind(c, CORE_LAM, t->name, ann, body);
 }
 
 /* (x : A) -> B and Sigma (x : A) B. */
@@ -1573,10 +1646,10 @@ static const char *name_owner(const Checker *c, const char *name) {
   for (i = 0; i < m->ctor_count; i++) {
     for (j = 0; j < m->ctors[i].field_count; j++) {
       if (strcmp(m->ctors[i].fields[j].name, name) == 0)
-        return "a domain field";
+        return m->ctors[i].is_event ? "an event field" : "a domain field";
     }
     if (strcmp(m->ctors[i].name, name) == 0)
-      return "a domain constructor";
+      return m->ctors[i].is_event ? "an event" : "a domain constructor";
   }
   i = find_def(m, name);
   if (i == NO_DEF)
@@ -1633,6 +1706,7 @@ static int check_ctor(Checker *c, uint32_t fam, const Ctor *ctor) {
       return 0;
   }
   ci->name = ctor->name;
+  ci->is_event = 0; /* S2 U6 R1: the arena is not zeroed */
   ci->family = fam;
   ci->fields = fields;
   ci->field_count = (uint32_t)ctor->field_count;
@@ -1677,6 +1751,7 @@ static int check_event(Checker *c, uint32_t fam, const Decl *d) {
     fields[j].recursive = 0;
   }
   ci->name = d->name;
+  ci->is_event = 1; /* S2 U6 R1 */
   ci->family = fam;
   ci->fields = fields;
   ci->field_count = (uint32_t)ctor->field_count;
@@ -1739,6 +1814,7 @@ static int check_def(Checker *c, const Decl *d) {
   info->name = d->name;
   info->origin = d->origin;
   info->body = body;
+  info->signature = t;
   info->type = tv;
   info->value = NULL;
   m->def_count++;
@@ -2063,14 +2139,15 @@ static const Value *entry_arg(Machine *m, const char *text, int is_flag) {
 }
 
 static int print_result(Machine *m, const char *name, const Value *v, FILE *out, FILE *err) {
+  (void)err; /* S2 U5: the EVAL_OVERFLOW line was its only use */
   switch (v->kind) {
   case VAL_NAT:
     fprintf(out, "%llu\n", (unsigned long long)v->nat);
     return 0;
   case VAL_TRAP:
-    fputs("trap\n", out);
-    fprintf(err, "langc: EVAL_OVERFLOW: %s: a Nat operation overflowed past 2^64-1\n", name);
-    return 0;
+    /* S2 U5: check_traps refuses each open obligation before eval, so no
+       trap value comes here (the VAL_TRAP kind goes in S3). */
+    return diag_fail(m->diag, "INTERNAL", name, "the evaluator found a trap, which the checker refuses") + 1;
   case VAL_OP:
     if (val_is(v, OP_FLAG_YES) || val_is(v, OP_FLAG_NO)) {
       fprintf(out, "%d\n", val_is(v, OP_FLAG_YES));
@@ -2131,4 +2208,417 @@ int eval_command(Machine *m, const char *name, char *const *args, int arg_count,
   if (v == NULL)
     return strcmp(m->diag->code != NULL ? m->diag->code : "", "EVAL_ARGS") == 0 ? 2 : 1;
   return print_result(m, name, v, out, err);
+}
+
+/* bylaw-lang S2 U1b: the interval pass (bylaw-lang-work/s2/u1/DESIGN.md
+   sections 2 to 7). Each definition alone (Q-S2-2): a parameter, a binder,
+   an application and a state word get the full range of their sort. The
+   kind IV_NONE means no record: a reader takes the full range of the sort
+   that it needs. The pass reports each open obligation of natAdd, natMul,
+   u256Add and toNat as `DEF: OP: open: HINT`. */
+typedef enum { IV_NONE, IV_NAT, IV_U256 } IvKind;
+
+typedef struct {
+  IvKind kind;
+  U256 lo;
+  U256 hi;
+} Ival;
+
+/* A bound fact (the term A has the interval IV) or a fit fact (the fit test
+   OP of A and B gave flagYes). DEPTH is the depth of A and B. */
+typedef enum { OBL_BOUND, OBL_FIT } OblFactKind;
+
+typedef struct OblFact OblFact;
+struct OblFact {
+  OblFactKind kind;
+  Op op;
+  const Core *a;
+  const Core *b;
+  uint32_t depth;
+  Ival iv;
+  const OblFact *next;
+};
+
+typedef struct {
+  Machine *m;
+  FILE *out;
+  const char *def;
+  int quiet;
+  int refuse; /* S2 U5 R2: 1 = the first open obligation is REFUSE_TRAP */
+  Ival *memo;
+  unsigned char *done;
+} Obl;
+
+typedef int (*OblWordOp)(U256 *out, const U256 *a, const U256 *b);
+
+#define OBL_HINT_NAT_ADD "put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe"
+#define OBL_HINT_NAT_MUL "put the natMul in the true branch of natMulOk on the same operands, or bound an operand with natLe"
+#define OBL_HINT_U256_ADD "put the u256Add in the true branch of u256AddOk on the same operands, or bound an operand with u256Le"
+#define OBL_HINT_TO_NAT "bound the operand with u256Le against 18446744073709551615u"
+
+static Ival ivl_none(void) {
+  Ival v;
+  memset(&v, 0, sizeof v);
+  v.kind = IV_NONE;
+  return v;
+}
+
+/* The largest number of KIND: 2^64 - 1 or 2^256 - 1. */
+static void ivl_top(IvKind kind, U256 *out) {
+  u256_from_u64(out, UINT64_MAX);
+  if (kind == IV_U256) out->limb[1] = out->limb[2] = out->limb[3] = UINT64_MAX;
+}
+
+static Ival ivl_point(IvKind kind, const U256 *x) {
+  Ival v;
+  v.kind = kind;
+  v.lo = *x;
+  v.hi = *x;
+  return v;
+}
+
+static Ival ivl_full(IvKind kind) {
+  Ival v = ivl_none();
+  v.kind = kind;
+  ivl_top(kind, &v.hi);
+  return v;
+}
+
+/* V as an interval of KIND: no record is the full range. */
+static Ival ivl_as(IvKind kind, Ival v) {
+  return v.kind == IV_NONE ? ivl_full(kind) : v;
+}
+
+static int ivl_empty(const Ival *v) {
+  return v->kind != IV_NONE && u256_cmp(&v->lo, &v->hi) > 0;
+}
+
+static Ival ivl_meet(Ival a, Ival b) {
+  if (a.kind == IV_NONE) return b;
+  if (b.kind == IV_NONE) return a;
+  if (u256_cmp(&b.lo, &a.lo) > 0) a.lo = b.lo;
+  if (u256_cmp(&b.hi, &a.hi) < 0) a.hi = b.hi;
+  return a;
+}
+
+static Ival ivl_join(Ival a, Ival b) {
+  if (a.kind == IV_NONE || a.kind != b.kind) return ivl_none();
+  if (u256_cmp(&b.lo, &a.lo) < 0) a.lo = b.lo;
+  if (u256_cmp(&b.hi, &a.hi) > 0) a.hi = b.hi;
+  return a;
+}
+
+/* Structural equality of X at depth DX and Y at depth DY. INNER counts the
+   binders inside the compared terms: a variable below INNER compares its
+   index, a free variable compares its de Bruijn level. */
+static int obl_eq(const Core *x, uint32_t dx, const Core *y, uint32_t dy, uint32_t inner) {
+  if (x == NULL || y == NULL) return x == y;
+  if (x->kind != y->kind) return 0;
+  switch (x->kind) {
+    case CORE_VAR:
+      if (x->index < inner || y->index < inner) return x->index == y->index;
+      return dx + inner - 1 - x->index == dy + inner - 1 - y->index;
+    case CORE_GLOBAL:
+      return x->index == y->index;
+    case CORE_NAT:
+    case CORE_UNIV:
+      return x->nat == y->nat;
+    case CORE_WORD:
+      return x->nat == y->nat && x->word != NULL && y->word != NULL && u256_cmp(x->word, y->word) == 0;
+    case CORE_TRAP:
+      return 1;
+    case CORE_LAM:
+      return obl_eq(x->b, dx, y->b, dy, inner + 1);
+    case CORE_PI:
+    case CORE_SIGMA:
+      return obl_eq(x->a, dx, y->a, dy, inner) && obl_eq(x->b, dx, y->b, dy, inner + 1);
+    case CORE_APP:
+      return obl_eq(x->a, dx, y->a, dy, inner) && obl_eq(x->b, dx, y->b, dy, inner);
+    case CORE_OP:
+      if (x->op != y->op || x->inst != y->inst || x->field != y->field || x->argc != y->argc) return 0;
+      for (uint32_t i = 0; i < x->argc; i++) {
+        if (!obl_eq(x->args[i], dx, y->args[i], dy, inner)) return 0;
+      }
+      return 1;
+  }
+  return 0;
+}
+
+/* V met with each bound fact on a term equal to K. */
+static Ival obl_bound(const OblFact *f, const Core *k, uint32_t depth, Ival v) {
+  for (; f != NULL; f = f->next) {
+    if (f->kind == OBL_BOUND && obl_eq(f->a, f->depth, k, depth, 0)) v = ivl_meet(v, f->iv);
+  }
+  return v;
+}
+
+/* 1 when a fit fact OP holds for A and B in either order. */
+static int obl_fit(const OblFact *f, Op op, const Core *a, const Core *b, uint32_t depth) {
+  for (; f != NULL; f = f->next) {
+    int same = f->kind == OBL_FIT && f->op == op;
+    if (same && obl_eq(f->a, f->depth, a, depth, 0) && obl_eq(f->b, f->depth, b, depth, 0)) return 1;
+    if (same && obl_eq(f->a, f->depth, b, depth, 0) && obl_eq(f->b, f->depth, a, depth, 0)) return 1;
+  }
+  return 0;
+}
+
+static const OblFact *obl_push(OblFact *slot, OblFactKind kind, Op op, const Core *a, const Core *b, uint32_t depth, Ival iv, const OblFact *next) {
+  slot->kind = kind;
+  slot->op = op;
+  slot->a = a;
+  slot->b = b;
+  slot->depth = depth;
+  slot->iv = iv;
+  slot->next = next;
+  return slot;
+}
+
+/* Report mode prints the line on OUT. Refuse mode (S2 U5 R2) gives the same
+   text as a REFUSE_TRAP diagnostic; the first one wins. Quiet mode does
+   neither. */
+static void obl_open(Obl *o, const char *op, const char *hint) {
+  if (o->quiet) return;
+  if (o->refuse) {
+    diag_fail(o->m->diag, "REFUSE_TRAP", o->def, "%s: open: %s", op, hint);
+  } else {
+    fprintf(o->out, "%s: %s: open: %s\n", o->def, op, hint);
+  }
+}
+
+static Ival obl_walk(Obl *o, const Core *k, uint32_t depth, const OblFact *facts);
+
+/* The interval of K without a report. */
+static Ival obl_ival(Obl *o, const Core *k, uint32_t depth, const OblFact *facts) {
+  int quiet = o->quiet;
+  o->quiet = 1;
+  Ival v = obl_walk(o, k, depth, facts);
+  o->quiet = quiet;
+  return v;
+}
+
+/* A global of sort Nat or U256: the interval of its body (section 3.3). A
+   body names earlier definitions only. */
+static Ival obl_global(Obl *o, uint32_t index) {
+  if (index >= o->m->def_count) return ivl_none();
+  const DefInfo *d = &o->m->defs[index];
+  IvKind kind = val_is(d->type, OP_NAT) ? IV_NAT : val_is(d->type, OP_U256) ? IV_U256 : IV_NONE;
+  if (kind == IV_NONE || d->body == NULL) return ivl_none();
+  if (o->done != NULL && o->done[index]) return o->memo[index];
+  Ival v = ivl_as(kind, obl_ival(o, d->body, 0, NULL));
+  if (o->done != NULL) {
+    o->memo[index] = v;
+    o->done[index] = 1;
+  }
+  return v;
+}
+
+/* natAdd, natMul, u256Add (section 5): discharged when the largest result
+   fits, or by a fit fact on the same operands. */
+static Ival obl_arith(Obl *o, const Core *k, uint32_t depth, const OblFact *facts, IvKind kind, OblWordOp f, Op fit, const char *name, const char *hint, Ival a, Ival b) {
+  Ival x = ivl_as(kind, a);
+  Ival y = ivl_as(kind, b);
+  Ival r = ivl_full(kind);
+  U256 top;
+  U256 lo;
+  U256 hi;
+  ivl_top(kind, &top);
+  int lo_fits = f(&lo, &x.lo, &y.lo) && u256_cmp(&lo, &top) <= 0;
+  if (f(&hi, &x.hi, &y.hi) && u256_cmp(&hi, &top) <= 0) {
+    r.lo = lo;
+    r.hi = hi;
+    return r;
+  }
+  if (obl_fit(facts, fit, k->args[0], k->args[1], depth)) {
+    if (lo_fits) r.lo = lo;
+    return r;
+  }
+  obl_open(o, name, hint);
+  return r;
+}
+
+/* natSub, u256Sub: monus, [lo_a monus hi_b, hi_a monus lo_b]. */
+static Ival obl_sub(IvKind kind, Ival a, Ival b) {
+  Ival x = ivl_as(kind, a);
+  Ival y = ivl_as(kind, b);
+  Ival r = x;
+  u256_sub(&r.lo, &x.lo, &y.hi);
+  u256_sub(&r.hi, &x.hi, &y.lo);
+  return r;
+}
+
+static Ival obl_to_nat(Obl *o, Ival a) {
+  Ival x = ivl_as(IV_U256, a);
+  U256 top;
+  ivl_top(IV_NAT, &top);
+  if (u256_cmp(&x.hi, &top) <= 0) {
+    x.kind = IV_NAT;
+    return x;
+  }
+  obl_open(o, "toNat", OBL_HINT_TO_NAT);
+  return ivl_full(IV_NAT);
+}
+
+/* flagIf c t e (sections 3.5 and 4): the true facts of c go to t, the false
+   facts to e. A branch with an empty bound is dead: it has no obligation. */
+static Ival obl_flag_if(Obl *o, const Core *k, uint32_t depth, const OblFact *facts) {
+  const Core *c = k->args[0];
+  OblFact tf[2];
+  OblFact ef[2];
+  const OblFact *tfacts = facts;
+  const OblFact *efacts = facts;
+  int t_live = 1;
+  int e_live = 1;
+  obl_walk(o, c, depth, facts);
+  if (c != NULL && c->kind == CORE_OP && c->argc == 2) {
+    Op op = c->op;
+    const Core *a = c->args[0];
+    const Core *b = c->args[1];
+    int le = op == OP_NAT_LE || op == OP_U256_LE;
+    int eq = op == OP_NAT_EQ || op == OP_U256_EQ;
+    int fit = op == OP_NAT_ADD_OK || op == OP_NAT_MUL_OK || op == OP_U256_ADD_OK || op == OP_U256_MUL_OK;
+    IvKind kind = op == OP_NAT_LE || op == OP_NAT_EQ ? IV_NAT : IV_U256;
+    Ival x = le || eq ? ivl_as(kind, obl_ival(o, a, depth, facts)) : ivl_none();
+    Ival y = le || eq ? ivl_as(kind, obl_ival(o, b, depth, facts)) : ivl_none();
+    if (le) {
+      /* t: a <= b. e: a > b, so lo_a := lo_b + 1 and hi_b := hi_a - 1. */
+      Ival ta = x;
+      Ival tb = y;
+      Ival ea = x;
+      Ival eb = y;
+      U256 one;
+      U256 top;
+      U256 bound;
+      u256_from_u64(&one, 1);
+      ivl_top(kind, &top);
+      if (u256_cmp(&y.hi, &ta.hi) < 0) ta.hi = y.hi;
+      if (u256_cmp(&x.lo, &tb.lo) > 0) tb.lo = x.lo;
+      if (u256_cmp(&y.lo, &top) >= 0) e_live = 0;
+      if (e_live && u256_add(&bound, &y.lo, &one) && u256_cmp(&bound, &ea.lo) > 0) ea.lo = bound;
+      if (u256_cmp(&x.hi, &one) < 0) e_live = 0;
+      if (e_live && u256_sub(&bound, &x.hi, &one) && u256_cmp(&bound, &eb.hi) < 0) eb.hi = bound;
+      t_live = !ivl_empty(&ta) && !ivl_empty(&tb);
+      e_live = e_live && !ivl_empty(&ea) && !ivl_empty(&eb);
+      tfacts = obl_push(&tf[0], OBL_BOUND, op, a, NULL, depth, ta, obl_push(&tf[1], OBL_BOUND, op, b, NULL, depth, tb, facts));
+      efacts = obl_push(&ef[0], OBL_BOUND, op, a, NULL, depth, ea, obl_push(&ef[1], OBL_BOUND, op, b, NULL, depth, eb, facts));
+    }
+    if (eq) {
+      Ival both = ivl_meet(x, y);
+      t_live = !ivl_empty(&both);
+      tfacts = obl_push(&tf[0], OBL_BOUND, op, a, NULL, depth, both, obl_push(&tf[1], OBL_BOUND, op, b, NULL, depth, both, facts));
+    }
+    if (fit) tfacts = obl_push(&tf[0], OBL_FIT, op, a, b, depth, ivl_none(), facts);
+  }
+  Ival tv = t_live ? obl_walk(o, k->args[1], depth, tfacts) : ivl_none();
+  Ival ev = e_live ? obl_walk(o, k->args[2], depth, efacts) : ivl_none();
+  if (!t_live) return ev;
+  if (!e_live) return tv;
+  return ivl_join(tv, ev);
+}
+
+static Ival obl_op(Obl *o, const Core *k, uint32_t depth, const OblFact *facts) {
+  if (k->op == OP_FLAG_IF && k->argc == 3) return obl_flag_if(o, k, depth, facts);
+  Ival a = ivl_none();
+  Ival b = ivl_none();
+  for (uint32_t i = 0; i < k->argc; i++) {
+    Ival v = obl_walk(o, k->args[i], depth, facts);
+    if (i == 0) a = v;
+    if (i == 1) b = v;
+  }
+  int two = k->argc == 2;
+  int one = k->argc == 1;
+  if (two && k->op == OP_NAT_ADD) return obl_arith(o, k, depth, facts, IV_NAT, u256_add, OP_NAT_ADD_OK, "natAdd", OBL_HINT_NAT_ADD, a, b);
+  if (two && k->op == OP_NAT_MUL) return obl_arith(o, k, depth, facts, IV_NAT, u256_mul, OP_NAT_MUL_OK, "natMul", OBL_HINT_NAT_MUL, a, b);
+  if (two && k->op == OP_U256_ADD) return obl_arith(o, k, depth, facts, IV_U256, u256_add, OP_U256_ADD_OK, "u256Add", OBL_HINT_U256_ADD, a, b);
+  if (two && k->op == OP_NAT_SUB) return obl_sub(IV_NAT, a, b);
+  if (two && k->op == OP_U256_SUB) return obl_sub(IV_U256, a, b);
+  if (one && k->op == OP_TO_NAT) return obl_to_nat(o, a);
+  if (one && k->op == OP_TO_U256) {
+    Ival x = ivl_as(IV_NAT, a);
+    x.kind = IV_U256;
+    return x;
+  }
+  return ivl_none();
+}
+
+/* The walk of section 6: pre-order, left to right. */
+static Ival obl_walk(Obl *o, const Core *k, uint32_t depth, const OblFact *facts) {
+  Ival v = ivl_none();
+  U256 n;
+  if (k == NULL) return v;
+  switch (k->kind) {
+    case CORE_VAR:
+    case CORE_TRAP:
+    case CORE_UNIV:
+      break;
+    case CORE_GLOBAL:
+      v = obl_global(o, k->index);
+      break;
+    case CORE_NAT:
+      u256_from_u64(&n, k->nat);
+      v = ivl_point(IV_NAT, &n);
+      break;
+    case CORE_WORD:
+      if (k->nat == WORD_U256 && k->word != NULL) v = ivl_point(IV_U256, k->word);
+      break;
+    case CORE_LAM:
+    case CORE_PI:
+    case CORE_SIGMA:
+      obl_walk(o, k->a, depth, facts);
+      obl_walk(o, k->b, depth + 1, facts);
+      break;
+    case CORE_APP:
+      obl_walk(o, k->a, depth, facts);
+      obl_walk(o, k->b, depth, facts);
+      break;
+    case CORE_OP:
+      v = obl_op(o, k, depth, facts);
+      break;
+  }
+  return obl_bound(facts, k, depth, v);
+}
+
+/* The type checker evaluates terms in signatures and field types too. Walk
+   their original core terms so normalization cannot hide an obligation. */
+static void obl_run(Machine *m, FILE *out, int refuse) {
+  Obl o;
+  o.m = m;
+  o.out = out;
+  o.def = "";
+  o.quiet = 0;
+  o.refuse = refuse;
+  o.memo = arena_alloc(m->arena, sizeof(Ival) * ((size_t)m->def_count + 1));
+  o.done = arena_alloc(m->arena, (size_t)m->def_count + 1);
+  if (o.memo == NULL || o.done == NULL) {
+    o.done = NULL;
+  } else {
+    memset(o.done, 0, (size_t)m->def_count + 1);
+  }
+  for (uint32_t i = 0; i < m->family_count; i++) {
+    const FamilyInfo *f = &m->families[i];
+    o.def = f->name;
+    for (uint32_t j = 0; j < f->param_count; j++)
+      obl_walk(&o, f->param_types[j], j, NULL);
+  }
+  for (uint32_t i = 0; i < m->ctor_count; i++) {
+    const CtorInfo *ctor = &m->ctors[i];
+    o.def = ctor->name;
+    for (uint32_t j = 0; j < ctor->field_count; j++)
+      obl_walk(&o, ctor->fields[j].type, m->families[ctor->family].param_count, NULL);
+  }
+  for (uint32_t i = 0; i < m->def_count; i++) {
+    const DefInfo *d = &m->defs[i];
+    o.def = d->name;
+    obl_walk(&o, d->signature, 0, NULL);
+    obl_walk(&o, d->body, 0, NULL);
+  }
+}
+
+int check_obligations(Machine *m, FILE *out) {
+  obl_run(m, out, 0);
+  return 1;
+}
+
+int check_traps(Machine *m) {
+  obl_run(m, NULL, 1);
+  return m->diag->set ? 0 : 1;
 }

@@ -1,2 +1,2 @@
--- S1 U6: ecAdd needs two points; 3u is a word.
-def f : Prod U256 U256 := ecAdd (pair 1u 2u) 3u
+-- S1 U6: ecAdd needs two points; 3u is a word (S2 U3: a point is a G1).
+def f : G1 := ecAdd g1Gen 3u

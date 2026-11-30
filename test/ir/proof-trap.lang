@@ -1,4 +1,4 @@
-def evidence : Nat -> Eq Nat 0 0 := fun n => flagIf (natEq (natAdd n 1) 0) refl refl
+def evidence : Nat -> Eq Nat 0 0 := fun n => flagIf (natAddOk n 1) (flagIf (natEq (natAdd n 1) 0) refl refl) refl
 def proofMove : Nat -> Nat := fun n => transport (fun (x : Nat) => Nat) (evidence n) 7
 def proofSymm : Nat -> Nat := fun n => transport (fun (x : Nat) => Nat) (symm (evidence n)) 7
 def baseProof : Eq Nat 0 0 := refl

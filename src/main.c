@@ -15,7 +15,8 @@ typedef enum {
   CMD_EVAL,
   CMD_IR,
   CMD_ABI,
-  CMD_BUILD
+  CMD_BUILD,
+  CMD_OBLIGATIONS
 } Command;
 
 typedef struct {
@@ -37,6 +38,7 @@ static const struct {
   {"ir", CMD_IR},
   {"abi", CMD_ABI},
   {"build", CMD_BUILD},
+  {"obligations", CMD_OBLIGATIONS},
 };
 
 static int usage(FILE *err) {
@@ -44,7 +46,8 @@ static int usage(FILE *err) {
         "       langc eval PROG NAME [ARGS...]\n"
         "       langc ir PROG\n"
         "       langc abi PROG\n"
-        "       langc build PROG -o OUT [--runtime]\n", err);
+        "       langc build PROG -o OUT [--runtime]\n"
+        "       langc obligations PROG\n", err);
   return 2;
 }
 
@@ -80,6 +83,7 @@ static int parse_options(int argc, char **argv, Options *opt, Diag *diag) {
     case CMD_CHECK:
     case CMD_IR:
     case CMD_ABI:
+    case CMD_OBLIGATIONS:
       return argc == 3 ? 1 : diag_fail(diag, "USAGE", NULL, "too many arguments");
     case CMD_EVAL:
       if (argc < 4) return diag_fail(diag, "USAGE", NULL, "eval needs a definition name");
@@ -125,6 +129,7 @@ static int run_target(const Options *opt, Machine *machine, Diag *diag) {
     case CMD_CHECK:
     case CMD_EVAL:
     case CMD_BUILD:
+    case CMD_OBLIGATIONS:
       break;
   }
   out = fopen(opt->out_path, "wb");
@@ -141,10 +146,14 @@ static int run(const Options *opt, Arena *arena, Diag *diag) {
   if (!front_load(arena, opt->prog_path, text, len, &decls, diag)) return 1;
   Machine machine;
   if (!check_program(arena, &decls, &machine, diag)) return 1;
+  /* S2 U5 R1: an open obligation refuses each command but obligations. */
+  if (opt->command != CMD_OBLIGATIONS && !check_traps(&machine)) return 1;
   switch (opt->command) {
     case CMD_CHECK:
       puts("ok");
       return 0;
+    case CMD_OBLIGATIONS:
+      return check_obligations(&machine, stdout) ? 0 : 1;
     case CMD_EVAL:
       return eval_command(&machine, opt->entry, opt->args, opt->arg_count, stdout, stderr);
     case CMD_IR:

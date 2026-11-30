@@ -21,11 +21,12 @@ normal=$(build/langc eval "$tmp/constructor.lang" value)
 printf 'def value : Unit -> Color := %s\ndef answer : Nat := fold 1 2 3 (value unit)\n' "$normal" >"$tmp/roundtrip.lang"
 test "$(build/langc eval "$tmp/roundtrip.lang" answer)" = 1
 
-# A generated eta binder must also print as a source identifier.
-printf 'def value : Unit -> Nat -> Nat -> Nat := fun u => natAdd\n' >"$tmp/eta.lang"
+# A generated eta binder must also print as a source identifier. natSub,
+# not natAdd: since S2 U5 an open natAdd refuses with REFUSE_TRAP.
+printf 'def value : Unit -> Nat -> Nat -> Nat := fun u => natSub\n' >"$tmp/eta.lang"
 normal=$(build/langc eval "$tmp/eta.lang" value)
-printf 'def value : Unit -> Nat -> Nat -> Nat := %s\ndef answer : Nat := value unit 4 9\n' "$normal" >"$tmp/roundtrip.lang"
-test "$(build/langc eval "$tmp/roundtrip.lang" answer)" = 13
+printf 'def value : Unit -> Nat -> Nat -> Nat := %s\ndef answer : Nat := value unit 9 4\n' "$normal" >"$tmp/roundtrip.lang"
+test "$(build/langc eval "$tmp/roundtrip.lang" answer)" = 5
 
 # More than 64 live binders used to read past the printer's name table.
 awk 'BEGIN {

@@ -1,0 +1,4 @@
+-- S2 U5: the overNat test of test/r1/words-trap.lang (helpers: big).
+-- Its first open obligation is a REFUSE_TRAP refusal.
+def big : U256 := 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffu
+def overNat : Nat := toNat (u256Add big 1u)

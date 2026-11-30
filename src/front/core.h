@@ -68,6 +68,14 @@ typedef enum {
   OP_NAT_MUL,
   OP_NAT_EQ,
   OP_NAT_LE,
+  /* bylaw-lang S2 U1a: the fit tests natAddOk x y, natMulOk x y (Nat Nat)
+     and u256AddOk x y, u256MulOk x y (U256 U256). flagYes when the sum or
+     the product is at most 2^64 - 1 (Nat) or 2^256 - 1 (U256). The test
+     itself never traps; a trap argument goes up as in natEq. */
+  OP_NAT_ADD_OK,
+  OP_NAT_MUL_OK,
+  OP_U256_ADD_OK,
+  OP_U256_MUL_OK,
   OP_FLAG_IF,
   OP_U256_ADD,
   OP_U256_SUB,
@@ -90,7 +98,17 @@ typedef enum {
   OP_KMAP,
   OP_KMAP_OF,
   OP_KMAP_GET,
-  OP_KMAP_SET
+  OP_KMAP_SET,
+  OP_ENTRY,
+  OP_OK,
+  OP_REFUSED,
+  OP_UNDERFUNDED,
+  OP_ENTRY_ELIM,
+  OP_G1,
+  OP_G1_OF,
+  OP_G1_X,
+  OP_G1_Y,
+  OP_G1_GEN
 } Op;
 
 /* The instance of pure, map, bind and filter (formers F5 and F8). */
@@ -107,7 +125,7 @@ typedef enum {
   CORE_WORD,   /* word; nat is WORD_U256 or WORD_ADDR */
   CORE_TRAP,   /* an overflow; only quote writes it */
   CORE_UNIV,   /* Type nat */
-  CORE_LAM,    /* fun name => b */
+  CORE_LAM,    /* fun name => b, with an optional type annotation a */
   CORE_PI,     /* (name : a) -> b */
   CORE_SIGMA,  /* Sigma (name : a) b */
   CORE_APP,    /* a b */
@@ -182,6 +200,7 @@ typedef struct {
   uint32_t family;
   const FieldInfo *fields;
   uint32_t field_count;
+  int is_event; /* S2 U6 R1: 1 = an event of Out (check_event) */
 } CtorInfo;
 
 /* A domain family. Its constructors are ctors[first_ctor ...]. A family
@@ -199,6 +218,7 @@ typedef struct {
   const char *name;
   Origin origin;
   const Core *body;
+  const Core *signature;
   const Value *type;
   const Value *value; /* computed when first used */
 } DefInfo;
@@ -220,7 +240,6 @@ typedef struct {
   uint32_t ctor_cap;
   unsigned depth;
   uint64_t fuel;
-  int overflowed;
 } Machine;
 
 /* Each function returns NULL (or 0) after a diagnostic. A NULL input gives a

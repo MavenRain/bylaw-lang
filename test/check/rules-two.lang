@@ -1,0 +1,13 @@
+-- S2 U6 R4: one rules form per program. The second form is the rules form of
+-- rules-small.lang with a new name; its view canTransfer is taken.
+def Move : Type 0 := Prod Addr (Prod Addr U256)
+def transfer : Addr -> Addr -> U256 -> Move :=
+  fun (f : Addr) (t : Addr) (x : U256) => pair f (pair t x)
+state State := makeState (bal : Map Addr U256) (cap : U256)
+def notF : Flag -> Flag := fun (b : Flag) => flagIf b flagNo flagYes
+def small : State -> Env -> Move -> Flag :=
+  fun (s : State) (e : Env) (m : Move) => u256Le (second (second m)) (cap s)
+def notSelf : State -> Env -> Move -> Flag :=
+  fun (s : State) (e : Env) (m : Move) => notF (addrEq (first m) (first (second m)))
+rules allowed State Move transfer := small | notSelf
+rules allowedTwo State Move transfer := small | notSelf

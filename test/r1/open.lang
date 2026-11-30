@@ -1,0 +1,5 @@
+-- S2 U1b: an operation on a parameter has an open obligation.
+def inc : Nat -> Nat := fun x => natAdd x 1
+def dbl : Nat -> Nat := fun x => natMul x 2
+def wadd : U256 -> U256 := fun w => u256Add w 1u
+def less : Nat -> Nat := fun x => natSub x 1

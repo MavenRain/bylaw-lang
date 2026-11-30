@@ -1,0 +1,3 @@
+-- S2 U5: the scale test of test/r1/entries-trap.lang.
+-- Its first open obligation is a REFUSE_TRAP refusal.
+def scale : (a k : Nat) -> Nat := fun (a k : Nat) => natMul a k

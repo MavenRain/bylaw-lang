@@ -591,6 +591,11 @@ static int elim_refused(Low *l) {
   return diag_fail(l->m->diag, "REFUSE_ELIM", l->m->def, "an elim on a run-time value has no Wasm lowering yet; use either (HOST-LIMIT)");
 }
 
+/* bylaw-lang S2 U2: an Entry value has no Wasm lowering until the S4 entry ABI. */
+static int entry_refused(Low *l) {
+  return diag_fail(l->m->diag, "REFUSE_ENTRY", l->m->def, "an Entry value must exist at run time; the entry ABI comes in S4 (HOST-LIMIT)");
+}
+
 /* 1 when the evaluator gave a value, else 0 after a diagnostic. */
 static int got(Low *l, const Value *v) {
   return v != NULL ? 1 : (l->m->diag->set ? 0 : internal(l, "a missing value"));
@@ -654,8 +659,10 @@ static int lower_canon(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_FLAG_NO:
   case OP_REFL:
   case OP_U256:
+  case OP_G1:
   case OP_ADDR:
   case OP_KMAP:
+  case OP_ENTRY:
     return give(l, out, 0, 0);
   case OP_FLAG_YES:
     return give(l, out, 1, 0);
@@ -674,10 +681,15 @@ static int lower_canon(Low *l, Buf *b, const Value *v, Operand *out) {
     return ctor_full(l, b, v, 0, 2, 1, out);
   case OP_CTOR:
     return lower_ctor(l, b, v, out);
+  case OP_OK:
+  case OP_REFUSED:
+  case OP_UNDERFUNDED:
+    return entry_refused(l);
   case OP_FIRST:
   case OP_SECOND:
   case OP_EITHER:
   case OP_OPTION_ELIM:
+  case OP_ENTRY_ELIM:
   case OP_ELIM:
   case OP_PURE:
   case OP_MAP:
@@ -698,9 +710,15 @@ static int lower_canon(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_NAT_MUL:
   case OP_NAT_EQ:
   case OP_NAT_LE:
+  case OP_NAT_ADD_OK:
+  case OP_NAT_MUL_OK:
   case OP_FLAG_IF:
   case OP_PROJ:
     return closure(l);
+  case OP_G1_OF:
+  case OP_G1_X:
+  case OP_G1_Y:
+  case OP_G1_GEN:
   case OP_U256_ADD:
   case OP_U256_SUB:
   case OP_U256_LE:
@@ -716,6 +734,8 @@ static int lower_canon(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_ZK_HP_AT:
   case OP_ZK_SIGN_AT:
   case OP_ZK_VERIFY_AT:
+  case OP_U256_ADD_OK:
+  case OP_U256_MUL_OK:
     return word_refused(l);
   case OP_KMAP_OF:
   case OP_KMAP_GET:
@@ -736,6 +756,17 @@ static int nat_bin(Low *l, Buf *b, const Value *v, IrOp op, int carry, Operand *
   if (carry)
     f = ex_or(l, f, ex_bin(l, op == IR_OP_ADD ? IR_OP_ADD_CARRY : IR_OP_MUL_CARRY, x.w, y.w));
   return atoms(l, b, ex_bin(l, op, x.w, y.w), f, out);
+}
+
+/* natAddOk and natMulOk (S2 U1a): 1 when CARRY (ADD_CARRY or MUL_CARRY) is
+   0. No new IR op: the Wasm form is the carry test of src/wasm.c, then
+   i64.eq 0. The test never traps: the flag is the or of the argument flags. */
+static int nat_fit(Low *l, Buf *b, const Value *v, IrOp carry, Operand *out) {
+  Operand x;
+  Operand y;
+  if (!lower(l, b, v->args[0], &x) || !lower(l, b, v->args[1], &y))
+    return 0;
+  return atoms(l, b, ex_bin(l, IR_OP_EQ, ex_bin(l, carry, x.w, y.w), ex_const(l, 0)), ex_or(l, x.f, y.f), out);
 }
 
 /* Field K of the block X, behind the guard on the flag of X. */
@@ -1223,6 +1254,7 @@ static int lower_stuck(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_FLAG_YES:
   case OP_FLAG_NO:
   case OP_U256:
+  case OP_G1:
   case OP_ADDR:
   case OP_KMAP:
   case OP_PAIR:
@@ -1236,6 +1268,10 @@ static int lower_stuck(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_REFL:
   case OP_CTOR:
   case OP_PURE:
+  case OP_ENTRY:
+  case OP_OK:
+  case OP_REFUSED:
+  case OP_UNDERFUNDED:
     return internal(l, "a stuck canonical value");
   case OP_FIRST:
   case OP_WITNESS:
@@ -1251,6 +1287,8 @@ static int lower_stuck(Low *l, Buf *b, const Value *v, Operand *out) {
     return two_cases(l, b, v, 0, out);
   case OP_ELIM:
     return elim_refused(l);
+  case OP_ENTRY_ELIM:
+    return entry_refused(l);
   case OP_MAP:
     return v->inst == CARRIER_LIST ? list_map(l, b, v, out) : carrier_map(l, b, v, out);
   case OP_BIND:
@@ -1283,8 +1321,16 @@ static int lower_stuck(Low *l, Buf *b, const Value *v, Operand *out) {
     return nat_bin(l, b, v, IR_OP_EQ, 0, out);
   case OP_NAT_LE:
     return nat_bin(l, b, v, IR_OP_LE, 0, out);
+  case OP_NAT_ADD_OK:
+    return nat_fit(l, b, v, IR_OP_ADD_CARRY, out);
+  case OP_NAT_MUL_OK:
+    return nat_fit(l, b, v, IR_OP_MUL_CARRY, out);
   case OP_FLAG_IF:
     return flag_if(l, b, v, out);
+  case OP_G1_OF:
+  case OP_G1_X:
+  case OP_G1_Y:
+  case OP_G1_GEN:
   case OP_U256_ADD:
   case OP_U256_SUB:
   case OP_U256_LE:
@@ -1300,6 +1346,8 @@ static int lower_stuck(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_ZK_HP_AT:
   case OP_ZK_SIGN_AT:
   case OP_ZK_VERIFY_AT:
+  case OP_U256_ADD_OK:
+  case OP_U256_MUL_OK:
     return word_refused(l);
   case OP_KMAP_OF:
   case OP_KMAP_GET:

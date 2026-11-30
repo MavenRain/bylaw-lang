@@ -38,7 +38,7 @@ the rule table; `src/front/check.c`, the program walk):
 
 | Rule | Form | Code |
 |---|---|---|
-| R1 | a `family` declaration | `REFUSE_DATA` |
+| R1 | a `family` declaration; an operation with an open no-trap obligation (S2 U5) | `REFUSE_DATA`; `REFUSE_TRAP` |
 | R2 | an `axiom` declaration | `REFUSE_AXIOM` |
 | R3 | `def rec`, or a definition that uses itself or a later definition | `REFUSE_REC` |
 | R4 | a core name, a domain name, a reserved name (`Bool`, `Text`) or a repeated name | `REFUSE_NAME` |
@@ -102,6 +102,7 @@ The types of restrict-lang `SPEC.md` section 5 and its host table that
 | `U256` | A 256-bit unsigned word: balances, counts, class numbers, scalars (base types) | Core type in C. Literal `Nu` (for example `1000u`); a literal above 2^256 - 1 refuses. Four i64 limbs in eval and on Wasm (O8). Probe-forced: Wasm MVP has no 256-bit type. |
 | `Addr` | A 160-bit account address (base types) | Core type in C. Literal `0x` and 40 hex digits. Only `addrEq` compares two addresses. |
 | `Map K V` | A finite map: balances, lock ends, classes, credential slots (base types) | Core type in C. A missing key gives the zero of `V`. A set to the zero of `V` removes the key. No delete, fold, size or key list. Print form `mapOf [(k, v), ...]`. |
+| `Flag` | A one-bit result: a rule test, a fit test (base types) | The constructors `flagYes` and `flagNo`. A Flag result of `langc eval` prints `1` or `0`, the i64 that the Wasm target returns and the differential grid compares; restrict-lang prints `flagYes` and `flagNo` (deviation, Q-S2-5 (a)). A Flag inside a value prints `flagYes` or `flagNo`. |
 | `Move` | One move of the token: transfer, mint or burn (base types) | `Sum (Prod Addr (Prod Addr U256)) (Sum (Prod Addr U256) (Prod Addr U256))`, with the helpers `transfer f t x`, `mint t x` and `burn f x`. |
 | `State` | The mirror state of the asset (base types) | The `state` form (U3). The fields of restrict-lang: `bal`, `holders`, `holdersIn`, `lockEnd`, `bound`; `used`, `clsOf`, `expires`, `ringX`, `ringY`; `pCapN`, `pCapCN`, `pLockD`, `pRegD`, `issuers`, `passCls`. `decided` drops (DAO). `bound` is a constant of the initial state, because `bindToken` is an amendment (`docs/PLAN.md` section 5). |
 | `Env` | The call context (base types) | `family Env := makeEnv (now : Nat) (block : U256) (caller : Addr) (self : Addr)` |
@@ -109,44 +110,47 @@ The types of restrict-lang `SPEC.md` section 5 and its host table that
 | `Empty` | The type with no closed term (rules) | `family Empty := emptyLoop (emptyOf : Empty)` in the domain file. |
 | `R.Dec P` | A decided rule (rules) | `Sum P (P -> Empty)`. Probe-forced (restrict-lang). |
 | `R` | The conjunction of the rules of one `rules` declaration (rules) | `rules R S M T := r1 \| ... \| rk` gives `R : S -> Env -> M -> Type 0`, the right-nested `Prod` of `R.rule.ri.holds`. |
-| `G1` | A point of the BN254 group G1 (credentials) | `Prod U256 U256`. A ring is `List (Prod U256 U256)`; a signature is `List U256`. |
-| Entry result | The result of an entry (base types) | `Option (Prod State (List Out))` in S1 (U3). S2 replaces it with the entry sum `Ok`, `Refused`, `Underfunded` (`docs/PLAN.md` section 2). |
+| `G1` | A point of the BN254 group G1 (credentials) | A base type (S2 U3): only `g1Of : U256 -> U256 -> Option G1` (it checks the curve), `g1Gen`, `ecAdd`, `ecMul` and `zkHpAt` make one; `g1X` and `g1Y` give the coordinates. A ring is `List G1`; a signature is `List U256`. Prints `pair X Y` (it keeps the pair-of-words value, as `Flag` keeps its Nat value). |
+| Entry result | The result of an entry (base types) | The built-in `Entry A` (S2 U2, Q-S2-3) with the constructors `ok A`, `refused Nat` and `underfunded Nat`. A hook returns `Entry (Prod State (List Out))`. `refused 1`: the hook may not run (a guard fails). `refused 2`: an amount does not fit (the false branch of a fit test). Only the S4 prologue makes `underfunded`. |
 
 ## 6. Core operations
 
 The operations of restrict-lang `SPEC.md` section 6 and its host table
 that `docs/PLAN.md` section 3 keeps. "Trap in restrict-lang" marks an
-operation that S2 changes: the checker discharges a no-overflow or bound
-obligation, or it refuses (O1).
+operation where restrict-lang traps; here the checker discharges its
+no-overflow or bound obligation, or it refuses with `REFUSE_TRAP` (S2 U5).
 
 | Operation | Type | Meaning (design section) |
 |---|---|---|
-| `u256Add` | `U256 -> U256 -> U256` | The sum. Trap in restrict-lang past 2^256 - 1. |
+| `u256Add` | `U256 -> U256 -> U256` | The sum. Trap in restrict-lang past 2^256 - 1; `u256AddOk a b` discharges it. |
 | `u256Sub` | `U256 -> U256 -> U256` | The difference; it stops at 0. |
 | `u256Eq`, `u256Le` | `U256 -> U256 -> Flag` | Equal; less than or equal. |
 | `toU256` | `Nat -> U256` | The only conversion into `U256`. |
-| `toNat` | `U256 -> Nat` | Trap in restrict-lang above 2^64 - 1. |
+| `toNat` | `U256 -> Nat` | Trap in restrict-lang above 2^64 - 1; a bound (a `u256Le` branch or a closed term) discharges it. |
+| `natAddOk`, `natMulOk` | `Nat -> Nat -> Flag` | `flagYes` when the sum or the product fits in 2^64 - 1. In the true branch of `flagIf` it discharges the obligation of `natAdd` or `natMul` on the same operands (S2 U5). |
+| `u256AddOk`, `u256MulOk` | `U256 -> U256 -> Flag` | The same for 2^256 - 1. The Wasm target refuses them with `REFUSE_WORD` until S3. |
 | `addrEq` | `Addr -> Addr -> Flag` | Equal addresses. |
 | `addrToU256` | `Addr -> U256` | The address as the low 160 bits. |
 | `mapEmpty`, `mapGet`, `mapSet` | `Map K V`; `Map K V -> K -> V`; `Map K V -> K -> V -> Map K V` | The keyed map. `mapOf` is the print form. |
 | `hash` | `U256 -> U256 -> U256` | Keccak-256 of the 64 bytes of two words, in C (U5). |
-| `ecAdd`, `ecMul` | `G1 -> G1 -> G1`; `G1 -> U256 -> G1` | The sum of two points of BN254 G1; k times a point. In C (U6). `(0, 0)` is the point at infinity. Trap in restrict-lang: a coordinate at or above p, or a point that is not on the curve. |
-| `zkKey`, `zkHpAt`, `zkSignAt`, `zkVerifyAt` | `Nat -> U256`; `G1 -> U256 -> G1`; `List G1 -> U256 -> U256 -> U256 -> List U256`; `List G1 -> U256 -> U256 -> List U256 -> Flag` | bLSAG ring signatures over BN254 G1, in C (U7, front/blsag.c): the test key i, the hash to point at a context word w, the signature `c_1, s_1 .. s_n, I.x, I.y` of ring member x on (w, m), and its check. Trap: an empty ring or a ring above 28 members, a bad point, a signer key that is zero, at or above r or not in the ring. An open argument keeps the call stuck. |
-| `step` | `State -> Env -> Move -> State` | The effect of a hook. `holders` changes only when a balance crosses zero. A mint moves the lock end of the receiver. |
-| `transferred`, `created`, `destroyed` | entries | Run `step`. `transferred` records `Broken` when `canTransfer` fails and still steps (a forced transfer). The revert arm of restrict-lang becomes `Refused` in S2. |
+| `ecAdd`, `ecMul` | `G1 -> G1 -> G1`; `G1 -> U256 -> G1` | The sum of two points of BN254 G1; k times a point. In C (U6). `(0, 0)` is the point at infinity. Total: each argument is a checked `G1` (restrict-lang traps on a bad point). |
+| `g1Of`, `g1Gen`, `g1X`, `g1Y` | `U256 -> U256 -> Option G1`; `G1`; `G1 -> U256`; `G1 -> U256` | `g1Of x y` is `some` for a point on the curve, else `none`; `g1Gen` is the generator; `g1X` and `g1Y` give the coordinates (S2 U3). |
+| `zkKey`, `zkHpAt`, `zkSignAt`, `zkVerifyAt` | `Nat -> U256`; `G1 -> U256 -> G1`; `List G1 -> U256 -> U256 -> U256 -> Option (List U256)`; `List G1 -> U256 -> U256 -> List U256 -> Flag` | bLSAG ring signatures over BN254 G1, in C (U7, front/blsag.c): the test key i, the hash to point at a context word w, the signature `c_1, s_1 .. s_n, I.x, I.y` of ring member x on (w, m), and its check. An empty ring or a ring above 28 members, or a signer key that is zero, at or above r or not in the ring, gives `none` from `zkSignAt` and `flagNo` from `zkVerifyAt`; so does a key image off the curve. No case traps. An open argument keeps the call stuck. |
+| `step` | `State -> Env -> Move -> Entry State` | The effect of a hook. In the tree it is `stepT : State -> Addr -> Addr -> U256 -> Entry State` (`test/restrict/mirror.lang`); an amount that does not fit gives `refused 2`. `holders` changes only when a balance crosses zero. A mint moves the lock end of the receiver. |
+| `transferred`, `created`, `destroyed` | entries | Run `step`. `transferred` records `Broken` when `canTransfer` fails and still steps (a forced transfer). The revert arm of restrict-lang gives `refused 1`. |
 | `holderCap`, `classCap`, `countryIn`, `lockUp` | `State -> Env -> Move -> Flag` | The rule tests. A cap decides on the state after the move. |
 | `canTransfer` | `(env : Env) -> (s : State) -> (f t : Addr) -> (x : U256) -> Flag` | The first bit of `R.dec`. Mint and burn are not checked. |
 | `elim` | `elim P c u` on `Unit`; `elim P l r s` on `Sum A B` | The dependent eliminator (U4a, Q-S1-10 (a)): the motive `P` may depend on the scrutinee. `either` is the non-dependent form. Lowering refuses an `elim` on a run-time value with `REFUSE_ELIM` (HOST-LIMIT). |
-| `rules R S M T := r1 \| ... \| rk` | declaration | The rules form (U4b). Each `ri` is a test `S -> Env -> M -> Flag`. It gives `R.rule.ri.holds`, `R.rule.ri.dec`, `R`, `R.dec`, `R.bit` (the `flagIf` of the tests), the helpers `R.B`, `R.yes`, `R.lift`, `R.Holds`, `R.Dec`, `R.Code`, `R.no`, `R.decide`, `R.both`, `R.bitOf`, and `canTransfer`. A rule that is not a Flag test fails in `R.rule.ri.holds` with `TYPE_MISMATCH`. A name may contain dots. |
+| `rules R S M T := r1 \| ... \| rk` | declaration | The rules form (U4b). Each `ri` is a test `S -> Env -> M -> Flag`. It gives `R.rule.ri.holds`, `R.rule.ri.dec`, `R`, `R.dec`, `R.bit` (the `flagIf` of the tests), the helpers `R.B`, `R.yes`, `R.lift`, `R.Holds`, `R.Dec`, `R.Code`, `R.no`, `R.decide`, `R.both`, `R.bitOf`, and `canTransfer`. A rule that is not a Flag test fails in `R.rule.ri.holds` with `TYPE_MISMATCH`. A name may contain dots. One rules form per program; its view is `canTransfer`, the export name. |
 | `cls`, `inSet` | `U256 -> U256`; `State -> U256 -> Flag` | The class of a key; membership in `passCls`. |
 | `zkKey` | `Nat -> U256` | The test key `hash(tag, i) mod r`. |
 | `zkHpAt` | `G1 -> U256 -> G1` | Hash to the curve with the context word. |
-| `zkSignAt`, `zkVerifyAt` | `zkSignAt ring x w m : List U256`; `zkVerifyAt ring w m sig : Flag` | The bLSAG ring signature with context `w`. Trap in restrict-lang: `zkSignAt` needs 0 < x < r and xG in the ring. |
-| `issue`, `register` | entries | `issue` writes a ring slot and records `Issued`. `register` checks a credential with `zkVerifyAt` and sets `used`, `clsOf` and `expires` (`now + regD`: trap in restrict-lang). |
+| `zkSignAt`, `zkVerifyAt` | `zkSignAt ring x w m : Option (List U256)`; `zkVerifyAt ring w m sig : Flag` | The bLSAG ring signature with context `w`. `zkSignAt` gives `some` only for 0 < x < r and xG in the ring (restrict-lang traps). |
+| `issue`, `register` | entries | `issue` writes a ring slot and records `Issued`. A class at or above 2^255 gives `refused 2` from `issue` and has an empty ring. `register` checks a credential with `zkVerifyAt` and sets `used`, `clsOf` and `expires` (`now + regD` under `natAddOk`; the false branch gives `refused 2`). |
 | `isVerified` | `(env : Env) -> (s : State) -> (w : Addr) -> Flag` | `now < expires s w`. |
 | `setCapN`, `setCapCN`, `setLockD`, `setRegD`, `setIssuer`, `setPass` | `State -> ... -> State` | Each changes one word of the state. In S5 an amendment applies them. `withGov` drops (DAO). |
 | `active` | `Charter -> RuleSet` | The fold of the charter history (U8, trimmed). |
-| `natAdd`, `natMul` | `Nat -> Nat -> Nat` | Host operations. They trap on u64 overflow today (`docs/PLAN.md` section 2, T-1). |
+| `natAdd`, `natMul` | `Nat -> Nat -> Nat` | Host operations. The checker refuses each one that can overflow u64 (`REFUSE_TRAP`, `docs/PLAN.md` section 2, T-1). It checks bodies and the original terms of types, including binder annotations. The refusal line is `langc: REFUSE_TRAP: DEF: OP: open: HINT`; `langc obligations FILE` reports each open obligation with its fix hint. |
 
 Dropped (`docs/PLAN.md` section 3): `bindToken`, `unbindToken`,
 `isTokenBound`, `getTokenBound`, `propose`, `enact`, the ballot context,
@@ -191,9 +195,10 @@ of relay-lang has two more lines (sqlite3 and the `-lsqlite3` link) from
 line 6; they do not apply here, because bylaw-lang links no library.
 
 The facts of `probe/CAPABILITY.md` that set the design: a program is one
-file; `natAdd` and `natMul` trap on u64 overflow; the evaluator prints
-`trap`; the module grows its memory and can trap at `unreachable`. These
-facts are the trap sites of `docs/PLAN.md` section 2.
+file; `natAdd` and `natMul` trapped on u64 overflow and the evaluator
+printed `trap` (S2 U5: the checker now refuses each open obligation with
+`REFUSE_TRAP`); the module grows its memory and can trap at
+`unreachable`. These facts are the trap sites of `docs/PLAN.md` section 2.
 
 The checks on the output (`test/gate.sh`): each module passes
 `wasm-validate` and `wasm-objdump -x`; the differential grid compares the

@@ -1,0 +1,4 @@
+-- S2 U5: the stackTrap test of test/r1/spine-trap.lang.
+-- Its first open obligation is a REFUSE_TRAP refusal.
+-- The last push has a trapped rest.
+def stackTrap : (n : Nat) -> Nat := fun (n : Nat) => fold 0 (fun (top : Nat) (acc : Nat) => top) (fold (fun (s : Stack) => push 5 s) (push 7 (fold (fun (s : Stack) => s) bottom (natAdd 18446744073709551615 1))) n)

@@ -11,11 +11,11 @@ def mint : Addr -> U256 -> Move := fun (t : Addr) (x : U256) => inr (inl (pair t
 def burn : Addr -> U256 -> Move := fun (f : Addr) (x : U256) => inr (inr (pair f x))
 
 -- The mirror state: the balances, the holder count, the holders of each class
--- code, the lock ends, the bound token and the token that the DAO decided to
--- bind. Part C: the used key images, the class code and the end of each
+-- code, the lock ends and the bound token. Part C: the used key images, the
+-- class code and the end of each
 -- registration, and the two coordinates of each ring slot. Part G: the four
 -- Params words, the issuer map and the class pass set.
-state State := makeState (bal : Map Addr U256) (holders : U256) (holdersIn : Map U256 U256) (lockEnd : Map Addr Nat) (bound : Addr) (decided : Addr) (used : Map U256 Flag) (clsOf : Map Addr U256) (expires : Map Addr Nat) (ringX : Map U256 U256) (ringY : Map U256 U256) (pCapN : U256) (pCapCN : U256) (pLockD : Nat) (pRegD : Nat) (issuers : Map Addr Flag) (passCls : Map U256 Flag)
+state State := makeState (bal : Map Addr U256) (holders : U256) (holdersIn : Map U256 U256) (lockEnd : Map Addr Nat) (bound : Addr) (used : Map U256 Flag) (clsOf : Map Addr U256) (expires : Map Addr Nat) (ringX : Map U256 U256) (ringY : Map U256 U256) (pCapN : U256) (pCapCN : U256) (pLockD : Nat) (pRegD : Nat) (issuers : Map Addr Flag) (passCls : Map U256 Flag)
 
 def noAddr : Addr := 0x0000000000000000000000000000000000000000
 def testToken : Addr := 0x00000000000000000000000000000000000000ee
@@ -24,7 +24,7 @@ def testToken : Addr := 0x00000000000000000000000000000000000000ee
 -- issuer issuer0 and the pass of class 0.
 def issuer0 : Addr := 0x00000000000000000000000000000000000000e1
 def init : State :=
-  makeState mapEmpty 0u mapEmpty mapEmpty noAddr testToken mapEmpty mapEmpty mapEmpty mapEmpty mapEmpty
+  makeState mapEmpty 0u mapEmpty mapEmpty noAddr mapEmpty mapEmpty mapEmpty mapEmpty mapEmpty
     2u 3u 86400 31536000 (mapSet mapEmpty issuer0 flagYes) (mapSet mapEmpty 0u flagYes)
 
 -- The class code of an address is its clsOf entry. An address that did not
@@ -33,7 +33,7 @@ def clsCode : State -> Addr -> U256 := fun (s : State) (a : Addr) => mapGet (cls
 
 def both : Flag -> Flag -> Flag := fun (a : Flag) (b : Flag) => flagIf a b flagNo
 def notF : Flag -> Flag := fun (a : Flag) => flagIf a flagNo flagYes
-def inc : U256 -> Flag -> U256 := fun (n : U256) (c : Flag) => flagIf c (u256Add n 1u) n
+def inc : U256 -> Flag -> U256 := fun (n : U256) (c : Flag) => flagIf c (flagIf (u256AddOk n 1u) (u256Add n 1u) n) n
 def dec : U256 -> Flag -> U256 := fun (n : U256) (c : Flag) => flagIf c (u256Sub n 1u) n
 def bump : Map U256 U256 -> U256 -> Flag -> Map U256 U256 :=
   fun (m : Map U256 U256) (k : U256) (c : Flag) => mapSet m k (inc (mapGet m k) c)
@@ -47,52 +47,64 @@ def gains : U256 -> U256 -> Flag := fun (b : U256) (x : U256) => both (notF (u25
 def loses : U256 -> U256 -> Flag := fun (b : U256) (x : U256) => both (notF (u256Eq b 0u)) (u256Le b x)
 
 -- A transfer. When f == t, no field changes. When x == 0, no count changes.
-def stepT : State -> Addr -> Addr -> U256 -> State :=
+def stepT : State -> Addr -> Addr -> U256 -> Entry State :=
   fun (s : State) (f : Addr) (t : Addr) (x : U256) =>
-    makeState
+    flagIf (u256AddOk (mapGet (bal s) t) x) (ok (makeState
       (mapSet (mapSet (bal s) f (flagIf (addrEq f t) (mapGet (bal s) f) (u256Sub (mapGet (bal s) f) x)))
         t (flagIf (addrEq f t) (mapGet (bal s) t) (u256Add (mapGet (bal s) t) x)))
       (dec (inc (holders s) (both (notF (addrEq f t)) (gains (mapGet (bal s) t) x)))
         (both (notF (addrEq f t)) (loses (mapGet (bal s) f) x)))
       (drop (bump (holdersIn s) (clsCode s t) (both (notF (addrEq f t)) (gains (mapGet (bal s) t) x)))
         (clsCode s f) (both (notF (addrEq f t)) (loses (mapGet (bal s) f) x)))
-      (lockEnd s) (bound s) (decided s)
+      (lockEnd s) (bound s)
       (used s) (clsOf s) (expires s) (ringX s) (ringY s)
-      (pCapN s) (pCapCN s) (pLockD s) (pRegD s) (issuers s) (passCls s)
+      (pCapN s) (pCapCN s) (pLockD s) (pRegD s) (issuers s) (passCls s)))
+      (refused 2)
 
 -- A mint. A mint of x > 0 moves the lock end of t to the later of the two
 -- times. The lock length is the state word pLockD. A mint of 0 changes
 -- nothing.
-def stepM : State -> Env -> Addr -> U256 -> State :=
+def stepM : State -> Env -> Addr -> U256 -> Entry State :=
   fun (s : State) (e : Env) (t : Addr) (x : U256) =>
-    makeState
+    flagIf (u256AddOk (mapGet (bal s) t) x) (flagIf (natAddOk (now e) (pLockD s)) (ok (makeState
       (mapSet (bal s) t (u256Add (mapGet (bal s) t) x))
       (inc (holders s) (gains (mapGet (bal s) t) x))
       (bump (holdersIn s) (clsCode s t) (gains (mapGet (bal s) t) x))
       (mapSet (lockEnd s) t (flagIf (u256Eq x 0u) (mapGet (lockEnd s) t) (later (mapGet (lockEnd s) t) (natAdd (now e) (pLockD s)))))
-      (bound s) (decided s)
+      (bound s)
       (used s) (clsOf s) (expires s) (ringX s) (ringY s)
-      (pCapN s) (pCapCN s) (pLockD s) (pRegD s) (issuers s) (passCls s)
+      (pCapN s) (pCapCN s) (pLockD s) (pRegD s) (issuers s) (passCls s)))
+      (refused 2))
+      (refused 2)
 
 -- A burn.
-def stepB : State -> Addr -> U256 -> State :=
+def stepB : State -> Addr -> U256 -> Entry State :=
   fun (s : State) (f : Addr) (x : U256) =>
-    makeState
+    ok (makeState
       (mapSet (bal s) f (u256Sub (mapGet (bal s) f) x))
       (dec (holders s) (loses (mapGet (bal s) f) x))
       (drop (holdersIn s) (clsCode s f) (loses (mapGet (bal s) f) x))
-      (lockEnd s) (bound s) (decided s)
+      (lockEnd s) (bound s)
       (used s) (clsOf s) (expires s) (ringX s) (ringY s)
-      (pCapN s) (pCapCN s) (pLockD s) (pRegD s) (issuers s) (passCls s)
+      (pCapN s) (pCapCN s) (pLockD s) (pRegD s) (issuers s) (passCls s))
 
 -- The hook effect: balances, counts and lock ends.
-def step : State -> Env -> Move -> State :=
+def step : State -> Env -> Move -> Entry State :=
   fun (s : State) (e : Env) (m : Move) =>
     either (fun (p : Prod Addr (Prod Addr U256)) => stepT s (first p) (first (second p)) (second (second p)))
       (fun (q : Sum (Prod Addr U256) (Prod Addr U256)) =>
         either (fun (p : Prod Addr U256) => stepM s e (first p) (second p))
           (fun (p : Prod Addr U256) => stepB s (first p) (second p)) q)
       m
+
+-- S2 U2: stateOr s r is the state of r, or s when r is refused (for the
+-- rows that want a State). withOut o r adds the outputs o to the state of r.
+def stateOr : State -> Entry State -> State :=
+  fun (s : State) (r : Entry State) => entry (fun (t : State) => t) (fun (n : Nat) => s) (fun (n : Nat) => s) r
+def stepS : State -> Env -> Move -> State := fun (s : State) (v : Env) (m : Move) => stateOr s (step s v m)
+def withOut : List Out -> Entry State -> Entry (Prod State (List Out)) :=
+  fun (o : List Out) (r : Entry State) =>
+    entry (fun (t : State) => ok (pair t o)) (fun (n : Nat) => refused n) (fun (n : Nat) => underfunded n) r
 
 -- L9: a token is bound and the caller is that token.
 def fromToken : State -> Env -> Flag :=
@@ -127,9 +139,9 @@ def moveTo : Move -> Addr :=
 -- The rule tests (restrict PLAN section 3.3). A cap decides on the state
 -- after the move, so a move to an address that holds tokens passes a full cap.
 def holderCap : State -> Env -> Move -> Flag :=
-  fun (s : State) (e : Env) (m : Move) => u256Le (holders (step s e m)) (pCapN s)
+  fun (s : State) (e : Env) (m : Move) => u256Le (holders (stepS s e m)) (pCapN s)
 def classCap : State -> Env -> Move -> Flag :=
-  fun (s : State) (e : Env) (m : Move) => u256Le (mapGet (holdersIn (step s e m)) capC) (pCapCN s)
+  fun (s : State) (e : Env) (m : Move) => u256Le (mapGet (holdersIn (stepS s e m)) capC) (pCapCN s)
 def countryIn : State -> Env -> Move -> Flag :=
   fun (s : State) (e : Env) (m : Move) => inSet s (clsCode s (moveTo m))
 def lockUp : State -> Env -> Move -> Flag :=
@@ -145,14 +157,14 @@ def alice : Addr := 0x00000000000000000000000000000000000000aa
 def bob : Addr := 0x00000000000000000000000000000000000000bb
 def carol : Addr := 0x00000000000000000000000000000000000000cc
 def e0 : Env := makeEnv 100 100u testToken selfAddr
-def s1 : State := step init e0 (mint alice 5u)
-def s2 : State := step s1 e0 (mint bob 3u)
+def s1 : State := stepS init e0 (mint alice 5u)
+def s2 : State := stepS s1 e0 (mint bob 3u)
 
 -- Part R laws by refl (docs/PLAN.md section 8). e1 is the lock end of alice
 -- and bob (86500), so the lock-up passes there.
 def e1 : Env := makeEnv 86500 86500u testToken selfAddr
-def s3 : State := step s2 e1 (transfer alice bob 5u)
-def s4 : State := step s2 e1 (mint carol 1u)
+def s3 : State := stepS s2 e1 (transfer alice bob 5u)
+def s4 : State := stepS s2 e1 (mint carol 1u)
 def dave : Addr := 0x00000000000000000000000000000000000000dd
 
 -- L1: the bit of canTransfer is the product of the test bits.
@@ -183,7 +195,7 @@ def capNewHolder : Eq Flag (holderCap s2 e1 (transfer alice carol 2u)) flagNo :=
 def capNewHolderView : Eq Flag (canTransfer e1 s2 alice carol 2u) flagNo := refl
 def capToHolder : Eq Flag (holderCap s2 e1 (transfer alice bob 2u)) flagYes := refl
 def capToHolderView : Eq Flag (canTransfer e1 s2 alice bob 2u) flagYes := refl
-def capPartialKeeps : Eq U256 (holders (step s2 e1 (transfer alice bob 2u))) 2u := refl
+def capPartialKeeps : Eq U256 (holders (stepS s2 e1 (transfer alice bob 2u))) 2u := refl
 def capFullToNew : Eq Flag (canTransfer e1 s2 alice carol 5u) flagYes := refl
 def capFullLowers : Eq U256 (holders s3) 1u := refl
 def capFullOpens : Eq Flag (canTransfer e1 s3 bob carol 2u) flagYes := refl
@@ -202,7 +214,7 @@ def lockNoSender : Eq Flag (lockUp s2 e0 (mint carol 1u)) flagYes := refl
 
 -- S1 U7b: Part C, restrict lines 198-201, 203-257 and 362-433 (line 202,
 -- selfAddr, is above). Path is Eq. natAdd traps on a u64 overflow (SPEC
--- section 6, T-1), as in restrict: regSet traps when now + pRegD is above
+-- section 6, T-1); since S2 U2, regSet gives refused 2 when now + pRegD is above
 -- 2^64 - 1.
 -- Part C (docs/PLAN.md sections 3.4 and 14). Q-S5-2 (a): the contract word
 -- comes from the constant selfAddr until the writer of S7. Q-S6-4 (a): an
@@ -212,11 +224,17 @@ def selfWord : U256 := addrToU256 selfAddr
 
 -- Q-S5-4 (a): two key slots for each class. Slot i of class c has the key
 -- c + c + i (the kit has no u256Mul).
-def slot : U256 -> U256 -> U256 := fun (c : U256) (i : U256) => u256Add (u256Add c c) i
-def ringKey : State -> U256 -> U256 -> Prod U256 U256 :=
-  fun (s : State) (c : U256) (i : U256) => pair (mapGet (ringX s) (slot c i)) (mapGet (ringY s) (slot c i))
-def ring : State -> U256 -> List (Prod U256 U256) :=
-  fun (s : State) (c : U256) => cons (ringKey s c 0u) (cons (ringKey s c 1u) nil)
+def slot : U256 -> U256 -> U256 := fun (c : U256) (i : U256) => flagIf (u256AddOk c c) (flagIf (u256AddOk (u256Add c c) i) (u256Add (u256Add c c) i) 0u) 0u
+def ringKey : State -> U256 -> U256 -> Option G1 :=
+  fun (s : State) (c : U256) (i : U256) =>
+    flagIf (both (u256AddOk c c) (u256Le i 1u))
+      (g1Of (mapGet (ringX s) (slot c i)) (mapGet (ringY s) (slot c i)))
+      none
+-- S2 U3: a slot whose words are not a G1 is not in the ring.
+def keepKey : Option G1 -> List G1 -> List G1 :=
+  fun (o : Option G1) (rest : List G1) => option rest (fun (q : G1) => cons q rest) o
+def ring : State -> U256 -> List G1 :=
+  fun (s : State) (c : U256) => keepKey (ringKey s c 0u) (keepKey (ringKey s c 1u) nil)
 
 -- The events of Part C. Registered shows the class and the key image only.
 event Issued (issuedClass : U256) (issuedSlot : U256)
@@ -224,17 +242,19 @@ event Registered (regClass : U256) (regX : U256) (regY : U256)
 
 def setKey : State -> U256 -> U256 -> U256 -> State :=
   fun (s : State) (k : U256) (kx : U256) (ky : U256) =>
-    makeState (bal s) (holders s) (holdersIn s) (lockEnd s) (bound s) (decided s)
+    makeState (bal s) (holders s) (holdersIn s) (lockEnd s) (bound s)
       (used s) (clsOf s) (expires s) (mapSet (ringX s) k kx) (mapSet (ringY s) k ky)
       (pCapN s) (pCapCN s) (pLockD s) (pRegD s) (issuers s) (passCls s)
 
 -- issue c i kx ky: an issuer writes the key (kx, ky) into slot i of class c.
--- A slot i > 1 is slot i - 2 of class c + 1, so issue reverts for it.
-def issue : (env : Env) -> (s : State) -> (c i kx ky : U256) -> Option (Prod State (List Out)) :=
+-- Issue accepts slots 0 and 1 of classes for which c + c fits in U256.
+def issue : (env : Env) -> (s : State) -> (c i kx ky : U256) -> Entry (Prod State (List Out)) :=
   fun (env : Env) (s : State) (c i kx ky : U256) =>
     flagIf (both (mapGet (issuers s) (caller env)) (u256Le i 1u))
-      (some (pair (setKey s (slot c i) kx ky) (cons (Issued c i) nil)))
-      none
+      (flagIf (u256AddOk c c)
+        (ok (pair (setKey s (slot c i) kx ky) (cons (Issued c i) nil)))
+        (refused 2))
+      (refused 1)
 
 -- Q-S5-5 (a), Q-S5-6 (a): the checks of register. The signature verifies over
 -- the ring of class c at the contract word, with the caller as the message.
@@ -245,19 +265,20 @@ def regOk : State -> Env -> U256 -> List U256 -> U256 -> U256 -> Flag :=
     both (zkVerifyAt (ring s c) selfWord (addrToU256 (caller e)) sig)
       (both (notF (mapGet (used s) (hash ix iy)))
         (flagIf (u256Eq (mapGet (bal s) (caller e)) 0u) flagYes (u256Eq (clsCode s (caller e)) c)))
-def regSet : State -> Env -> U256 -> U256 -> U256 -> State :=
+def regSet : State -> Env -> U256 -> U256 -> U256 -> Entry State :=
   fun (s : State) (e : Env) (c : U256) (ix : U256) (iy : U256) =>
-    makeState (bal s) (holders s) (holdersIn s) (lockEnd s) (bound s) (decided s)
+    flagIf (natAddOk (now e) (pRegD s)) (ok (makeState (bal s) (holders s) (holdersIn s) (lockEnd s) (bound s)
       (mapSet (used s) (hash ix iy) flagYes) (mapSet (clsOf s) (caller e) c)
       (mapSet (expires s) (caller e) (natAdd (now e) (pRegD s))) (ringX s) (ringY s)
-      (pCapN s) (pCapCN s) (pLockD s) (pRegD s) (issuers s) (passCls s)
+      (pCapN s) (pCapCN s) (pLockD s) (pRegD s) (issuers s) (passCls s)))
+      (refused 2)
 
 -- register c c1 s1 s2 ix iy: the five words of a signature for n = 2.
-def register : (env : Env) -> (s : State) -> (c c1 s1 s2 ix iy : U256) -> Option (Prod State (List Out)) :=
+def register : (env : Env) -> (s : State) -> (c c1 s1 s2 ix iy : U256) -> Entry (Prod State (List Out)) :=
   fun (env : Env) (s : State) (c c1 s1 s2 ix iy : U256) =>
     flagIf (regOk s env c (cons c1 (cons s1 (cons s2 (cons ix (cons iy nil))))) ix iy)
-      (some (pair (regSet s env c ix iy) (cons (Registered c ix iy) nil)))
-      none
+      (withOut (cons (Registered c ix iy) nil) (regSet s env c ix iy))
+      (refused 1)
 
 -- L8 (Q-S5-6 (a)): a registration is live before its end. An address that
 -- did not register has the end 0.
@@ -267,39 +288,47 @@ def isVerified : (env : Env) -> (s : State) -> (w : Addr) -> Flag :=
 -- Part C laws by refl (docs/PLAN.md section 8). The issuer issuer0 puts the keys of
 -- zkKey 0 and zkKey 1 into the ring of class 1 and the key of zkKey 2 into
 -- slot 0 of class 0. dave and erin hold no tokens. alice holds 5u in class 0.
-def gen : Prod U256 U256 := pair 1u 2u
-def k0 : Prod U256 U256 := ecMul gen (zkKey 0)
-def k1 : Prod U256 U256 := ecMul gen (zkKey 1)
-def k2 : Prod U256 U256 := ecMul gen (zkKey 2)
+def gen : G1 := g1Gen
+def k0 : G1 := ecMul gen (zkKey 0)
+def k1 : G1 := ecMul gen (zkKey 1)
+def k2 : G1 := ecMul gen (zkKey 2)
+def unsig : Option (List U256) -> List U256 := fun (o : Option (List U256)) => option nil (fun (s : List U256) => s) o
 def erin : Addr := 0x0000000000000000000000000000000000000099
 def eI : Env := makeEnv 100 100u issuer0 selfAddr
 def eD : Env := makeEnv 100 100u dave selfAddr
 def eE : Env := makeEnv 100 100u erin selfAddr
 def eA : Env := makeEnv 100 100u alice selfAddr
-def r1 : State := setKey (setKey (setKey s2 (slot 1u 0u) (first k0) (second k0)) (slot 1u 1u) (first k1) (second k1)) (slot 0u 0u) (first k2) (second k2)
+def r1 : State := setKey (setKey (setKey s2 (slot 1u 0u) (g1X k0) (g1Y k0)) (slot 1u 1u) (g1X k1) (g1Y k1)) (slot 0u 0u) (g1X k2) (g1Y k2)
 
 -- issue: the issuer only, and slots 0 and 1 only.
-def issueSets : Eq (Option (Prod State (List Out))) (issue eI s2 1u 0u (first k0) (second k0))
-  (some (pair (setKey s2 (slot 1u 0u) (first k0) (second k0)) (cons (Issued 1u 0u) nil))) := refl
-def issueNotIssuer : Eq (Option (Prod State (List Out))) (issue eD s2 1u 0u (first k0) (second k0)) none := refl
-def issueNoSlot2 : Eq (Option (Prod State (List Out))) (issue eI s2 1u 2u (first k0) (second k0)) none := refl
-def ringSlot : Eq (Prod U256 U256) (ringKey r1 1u 1u) k1 := refl
+def issueSets : Eq (Entry (Prod State (List Out))) (issue eI s2 1u 0u (g1X k0) (g1Y k0))
+  (ok (pair (setKey s2 (slot 1u 0u) (g1X k0) (g1Y k0)) (cons (Issued 1u 0u) nil))) := refl
+def issueNotIssuer : Eq (Entry (Prod State (List Out))) (issue eD s2 1u 0u (g1X k0) (g1Y k0)) (refused 1) := refl
+def issueNoSlot2 : Eq (Entry (Prod State (List Out))) (issue eI s2 1u 2u (g1X k0) (g1Y k0)) (refused 1) := refl
+def ringSlot : Eq (Option G1) (ringKey r1 1u 1u) (some k1) := refl
+def classLimit : U256 := 0x7fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffu
+def classOverflow : U256 := 0x8000000000000000000000000000000000000000000000000000000000000000u
+def lastSlot : Eq U256 (slot classLimit 1u) 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffu := refl
+def issueOversize : Eq (Entry (Prod State (List Out))) (issue eI s2 classOverflow 0u (g1X k0) (g1Y k0)) (refused 2) := refl
+def ringOversize : Eq (List G1) (ring r1 classOverflow) nil := refl
 
 -- The key image of zkKey j at the word w.
-def imgAt : Nat -> U256 -> Prod U256 U256 :=
+def imgAt : Nat -> U256 -> G1 :=
   fun (j : Nat) (w : U256) => ecMul (zkHpAt (ecMul gen (zkKey j)) w) (zkKey j)
-def img0 : Prod U256 U256 := imgAt 0 selfWord
-def img1 : Prod U256 U256 := imgAt 1 selfWord
-def img2 : Prod U256 U256 := imgAt 2 selfWord
-def sigD : List U256 := zkSignAt (ring r1 1u) (zkKey 0) selfWord (addrToU256 dave)
-def sigE : List U256 := zkSignAt (ring r1 1u) (zkKey 0) selfWord (addrToU256 erin)
-def r2 : State := regSet r1 eD 1u (first img0) (second img0)
+def img0 : G1 := imgAt 0 selfWord
+def img1 : G1 := imgAt 1 selfWord
+def img2 : G1 := imgAt 2 selfWord
+def sigD : List U256 := unsig (zkSignAt (ring r1 1u) (zkKey 0) selfWord (addrToU256 dave))
+def sigE : List U256 := unsig (zkSignAt (ring r1 1u) (zkKey 0) selfWord (addrToU256 erin))
+def r2 : State := stateOr r1 (regSet r1 eD 1u (g1X img0) (g1Y img0))
+-- S2 U2 fit test: now + pRegD is above 2^64 - 1, so regSet gives refused 2.
+def fitReg : Entry State := regSet r1 (makeEnv 18446744073709551615 0u dave selfAddr) 1u 1u 2u
 
 -- register: the signature of dave verifies at the contract word, for dave and
 -- class 1 only.
-def regDave : Eq Flag (regOk r1 eD 1u sigD (first img0) (second img0)) flagYes := refl
-def regOtherCaller : Eq Flag (regOk r1 eE 1u sigD (first img0) (second img0)) flagNo := refl
-def regOtherClass : Eq Flag (regOk r1 eD 0u sigD (first img0) (second img0)) flagNo := refl
+def regDave : Eq Flag (regOk r1 eD 1u sigD (g1X img0) (g1Y img0)) flagYes := refl
+def regOtherCaller : Eq Flag (regOk r1 eE 1u sigD (g1X img0) (g1Y img0)) flagNo := refl
+def regOtherClass : Eq Flag (regOk r1 eD 0u sigD (g1X img0) (g1Y img0)) flagNo := refl
 def regOtherWord : Eq Flag (zkVerifyAt (ring r1 1u) (addrToU256 testToken) (addrToU256 dave) sigD) flagNo := refl
 -- bylaw R4: an event field is a domain name, so restrict row regClass is regDaveClass.
 def regDaveClass : Eq U256 (clsCode r2 dave) 1u := refl
@@ -308,18 +337,18 @@ def regDaveClass : Eq U256 (clsCode r2 dave) 1u := refl
 -- erin with the same key verifies, but erin cannot register. At another
 -- contract word the key image is another point (O8).
 def l7Verifies : Eq Flag (zkVerifyAt (ring r2 1u) selfWord (addrToU256 erin) sigE) flagYes := refl
-def l7Used : Eq Flag (regOk r2 eE 1u sigE (first img0) (second img0)) flagNo := refl
-def l7Context : Eq Flag (u256Eq (first img0) (first (imgAt 0 (addrToU256 testToken)))) flagNo := refl
+def l7Used : Eq Flag (regOk r2 eE 1u sigE (g1X img0) (g1Y img0)) flagNo := refl
+def l7Context : Eq Flag (u256Eq (g1X img0) (g1X (imgAt 0 (addrToU256 testToken)))) flagNo := refl
 
 -- Q-S5-6 (a): alice holds tokens in class 0, so a register into class 1
 -- reverts and a register into class 0 is valid. A renewal in the same class
 -- with a new key is valid (O10).
-def sigA1 : List U256 := zkSignAt (ring r1 1u) (zkKey 1) selfWord (addrToU256 alice)
-def sigA0 : List U256 := zkSignAt (ring r1 0u) (zkKey 2) selfWord (addrToU256 alice)
-def sigR : List U256 := zkSignAt (ring r2 1u) (zkKey 1) selfWord (addrToU256 dave)
-def holderMoves : Eq Flag (regOk r1 eA 1u sigA1 (first img1) (second img1)) flagNo := refl
-def holderStays : Eq Flag (regOk r1 eA 0u sigA0 (first img2) (second img2)) flagYes := refl
-def renewDave : Eq Flag (regOk r2 (makeEnv 200 200u dave selfAddr) 1u sigR (first img1) (second img1)) flagYes := refl
+def sigA1 : List U256 := unsig (zkSignAt (ring r1 1u) (zkKey 1) selfWord (addrToU256 alice))
+def sigA0 : List U256 := unsig (zkSignAt (ring r1 0u) (zkKey 2) selfWord (addrToU256 alice))
+def sigR : List U256 := unsig (zkSignAt (ring r2 1u) (zkKey 1) selfWord (addrToU256 dave))
+def holderMoves : Eq Flag (regOk r1 eA 1u sigA1 (g1X img1) (g1Y img1)) flagNo := refl
+def holderStays : Eq Flag (regOk r1 eA 0u sigA0 (g1X img2) (g1Y img2)) flagYes := refl
+def renewDave : Eq Flag (regOk r2 (makeEnv 200 200u dave selfAddr) 1u sigR (g1X img1) (g1Y img1)) flagYes := refl
 
 -- L8: the registration of dave ends at 100 + regD.
 def l8Live : Eq Flag (isVerified (makeEnv 31536099 31536099u dave selfAddr) r2 dave) flagYes := refl

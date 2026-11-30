@@ -1,0 +1,4 @@
+-- S2 U6 R1: a definition cannot have the name of an event field. The event
+-- line is the one of event-proj.lang; the def line is the one of event-def.lang.
+event Moved (movedTo : Addr) (movedAmt : U256)
+def movedTo : Nat := 1

@@ -500,6 +500,7 @@ static int parse_decl(Parser *p, Decl *d) {
   d->col = tok->col;
   d->is_state = tok->kind == TOK_KW_STATE;
   d->is_event = tok->kind == TOK_KW_EVENT;
+  d->is_rec = 0; /* S2 U6 R3: the arena is not zeroed */
   switch (tok->kind) {
     case TOK_KW_DEF: return parse_def(p, d);
     case TOK_KW_AXIOM: return parse_axiom(p, d);

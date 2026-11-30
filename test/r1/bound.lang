@@ -1,0 +1,5 @@
+-- S2 U1b: a natLe or natEq test bounds its operands in each branch.
+def inc : Nat -> Nat := fun x => flagIf (natLe x 100) (natAdd x 1) (natAdd x 1)
+def flip : Nat -> Nat := fun x => flagIf (natLe 100 x) (natAdd x 1) (natAdd x 1)
+def same : Nat -> Nat := fun x => flagIf (natEq x 7) (natMul x x) (natMul x x)
+def dead : Nat -> Nat := fun x => flagIf (natLe x 18446744073709551615) (natAdd x 0) (natAdd x 1)

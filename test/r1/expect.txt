@@ -1,0 +1,28 @@
+open.lang: inc: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+open.lang: dbl: natMul: open: put the natMul in the true branch of natMulOk on the same operands, or bound an operand with natLe
+open.lang: wadd: u256Add: open: put the u256Add in the true branch of u256AddOk on the same operands, or bound an operand with u256Le
+fit.lang: other: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+bound.lang: inc: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+bound.lang: flip: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+bound.lang: same: natMul: open: put the natMul in the true branch of natMulOk on the same operands, or bound an operand with natLe
+closed.lang: peak: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+closed.lang: viaBig: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+word.lang: down: toNat: open: bound the operand with u256Le against 18446744073709551615u
+spine-trap.lang: upTrap: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+spine-trap.lang: upTrap: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+spine-trap.lang: trapSum: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+spine-trap.lang: filterTrap: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+spine-trap.lang: filterTrap: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+spine-trap.lang: bindTrap: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+spine-trap.lang: stackTrap: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+words-trap.lang: wide: toNat: open: bound the operand with u256Le against 18446744073709551615u
+words-trap.lang: overNat: u256Add: open: put the u256Add in the true branch of u256AddOk on the same operands, or bound an operand with u256Le
+words-trap.lang: overNat: toNat: open: bound the operand with u256Le against 18446744073709551615u
+entries-trap.lang: addPrice: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+entries-trap.lang: scale: natMul: open: put the natMul in the true branch of natMulOk on the same operands, or bound an operand with natLe
+types.lang: Counted: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+types.lang: makeState: natMul: open: put the natMul in the true branch of natMulOk on the same operands, or bound an operand with natLe
+types.lang: erased: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+types.lang: erased: natMul: open: put the natMul in the true branch of natMulOk on the same operands, or bound an operand with natLe
+types.lang: annotated: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe
+types.lang: inferred: natAdd: open: put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe

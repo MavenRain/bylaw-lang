@@ -1,0 +1,4 @@
+-- S2 U4: the old forms of examples/entries.lang addPrice and scale; U5 makes
+-- each a REFUSE_TRAP row.
+def addPrice : (a : Nat) -> (b : Nat) -> Nat := fun (a : Nat) (b : Nat) => natAdd a b
+def scale : (a k : Nat) -> Nat := fun (a k : Nat) => natMul a k

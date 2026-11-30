@@ -11,5 +11,9 @@ def le : Eq Flag (u256Le 2u 3u) flagYes := refl
 def apart : Eq Flag (addrEq a b) flagNo := refl
 def hexEq : Eq Flag (u256Eq 0xffu 255u) flagYes := refl
 def small : Nat := toNat (u256Add 40u 2u)
-def wide : Nat := toNat big
-def overNat : Nat := toNat (u256Add big 1u)
+-- S2 U4: wide and overNat (closed overflows) moved to test/r1/words-trap.lang.
+-- S2 U1a: the U256 fit tests (closed). There is no u256Mul; u256MulOk is a test only.
+def addFitYes : Flag := u256AddOk 115792089237316195423570985008687907853269984665640564039457584007913129639934u 1u
+def addFitNo : Flag := u256AddOk 115792089237316195423570985008687907853269984665640564039457584007913129639935u 1u
+def mulFitYes : Flag := u256MulOk 340282366920938463463374607431768211455u 340282366920938463463374607431768211457u
+def mulFitNo : Flag := u256MulOk 340282366920938463463374607431768211456u 340282366920938463463374607431768211456u

@@ -1,0 +1,4 @@
+-- S2 U5: the upTrap test of test/r1/spine-trap.lang.
+-- Its first open obligation is a REFUSE_TRAP refusal.
+-- At seed 3 the step gives some(trap), so the list gets a trap tail.
+def upTrap : (n : Nat) -> List Nat := fun (n : Nat) => unfold (fun (k : Nat) => flagIf (natEq k 3) (some (fold (fun (p : Prod Nat Nat) => p) (pair 0 0) (natAdd 18446744073709551615 1))) (some (pair k (natAdd k 1)))) n 1

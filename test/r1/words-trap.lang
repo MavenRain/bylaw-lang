@@ -1,0 +1,5 @@
+-- S2 U4: the closed overflow tests of test/restrict/words.lang; U5 makes each
+-- a REFUSE_TRAP row.
+def big : U256 := 0xffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffu
+def wide : Nat := toNat big
+def overNat : Nat := toNat (u256Add big 1u)

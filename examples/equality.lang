@@ -6,4 +6,4 @@ def back : Eq Nat cost price := symm same
 def round : Eq Nat price price := trans same back
 def moved : (P : (n : Nat) -> Type 0) -> (u : P price) -> P cost :=
   fun (P : (n : Nat) -> Type 0) (u : P price) => transport P same u
-def bumped : Eq Nat (natAdd price 1) (natAdd cost 1) := cong (fun (n : Nat) => natAdd n 1) same
+def bumped : Eq Nat (natAdd price 1) (natAdd cost 1) := cong (fun (n : Nat) => flagIf (natAddOk n 1) (natAdd n 1) 0) same

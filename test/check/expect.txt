@@ -45,3 +45,15 @@ ecadd-type.lang TYPE_MISMATCH
 ecmul-type.lang TYPE_MISMATCH
 zkkey-type.lang TYPE_MISMATCH
 zkring-type.lang TYPE_MISMATCH
+g1-pair.lang TYPE_MISMATCH
+trap-up.lang REFUSE_TRAP
+trap-sum.lang REFUSE_TRAP
+trap-filter.lang REFUSE_TRAP
+trap-bind.lang REFUSE_TRAP
+trap-stack.lang REFUSE_TRAP
+trap-wide.lang REFUSE_TRAP
+trap-over-nat.lang REFUSE_TRAP
+trap-add-price.lang REFUSE_TRAP
+trap-scale.lang REFUSE_TRAP
+event-field-def.lang REFUSE_NAME
+rules-two.lang REFUSE_NAME

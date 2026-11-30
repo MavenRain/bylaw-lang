@@ -1,0 +1,7 @@
+-- S2 U1b: a closed term has an exact interval; a global of sort Nat gives the interval of its body.
+def peak : Nat := natAdd 18446744073709551615 1
+def small : Nat := natAdd 2 3
+def big : Nat := 18446744073709551615
+def viaBig : Nat := natAdd big 1
+def two : Nat := 2
+def viaTwo : Nat := natAdd two 3

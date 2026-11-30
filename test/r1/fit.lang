@@ -1,0 +1,6 @@
+-- S2 U1b: the true branch of a fit test on the same operands discharges the operation.
+def inc : Nat -> Nat := fun x => flagIf (natAddOk x 1) (natAdd x 1) 0
+def incSwap : Nat -> Nat := fun x => flagIf (natAddOk 1 x) (natAdd x 1) 0
+def dbl : Nat -> Nat := fun x => flagIf (natMulOk x 2) (natMul x 2) 0
+def wadd : U256 -> U256 := fun w => flagIf (u256AddOk w 1u) (u256Add w 1u) 0u
+def other : Nat -> Nat -> Nat := fun x => fun y => flagIf (natAddOk x 1) (natAdd y 1) 0
