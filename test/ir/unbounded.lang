@@ -1,0 +1,7 @@
+-- A loop count with no constant bound (S3 U4, PLAN T-4). The fold runs `n`
+-- times and each run allocates one list block, so the heap has no constant
+-- bound. `langc check` accepts this file. `langc ir` and `langc build` refuse
+-- the entry with REFUSE_LOWER. The fix is a `natLe` test of `n` around the
+-- body: see foldOnes in test/ir/spine.lang.
+def noNats : List Nat := nil
+def unbounded : (n : Nat) -> Nat := fun (n : Nat) => fold (fun (x : Nat) (acc : Nat) => flagIf (natAddOk x acc) (natAdd x acc) 0) 0 (fold (fun (acc : List Nat) => cons 2 acc) noNats n)

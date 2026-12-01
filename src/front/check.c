@@ -149,6 +149,7 @@ static const Builtin BUILTINS[] = {
   {"flagIf", 3, RULE_FLAG_IF, OP_FLAG_IF, OP_FLAG, 0},
   {"u256Add", 2, RULE_U256_2, OP_U256_ADD, OP_U256, 0},
   {"u256Sub", 2, RULE_U256_2, OP_U256_SUB, OP_U256, 0},
+  {"u256Mul", 2, RULE_U256_2, OP_U256_MUL, OP_U256, 0},
   {"u256Le", 2, RULE_U256_2, OP_U256_LE, OP_FLAG, 0},
   {"u256Eq", 2, RULE_U256_2, OP_U256_EQ, OP_FLAG, 0},
   {"u256AddOk", 2, RULE_U256_2, OP_U256_ADD_OK, OP_FLAG, 0},
@@ -754,6 +755,21 @@ static const Value *motive_domain(Checker *c, const Value *pt, uint32_t *d) {
   return vnul(FAIL(c, "TYPE_MISMATCH", "elim needs a motive of type X -> Type k, found a term of type %s", show(c, pt)));
 }
 
+/* S3 U7: check, but a failure leaves no diagnostic. */
+static const Core *try_check(Checker *c, const Term *t, const Value *type) {
+  Diag saved = *c->m->diag;
+  const Core *k = check(c, t, type);
+  if (k == NULL)
+    *c->m->diag = saved;
+  return k;
+}
+
+/* The count text of elim (S2 U6 R2, S3 U7). TAIL is "" or " and no
+   scrutinee". */
+static const Core *elim_count(Checker *c, const Value *st, uint32_t want, uint32_t found, const char *tail) {
+  return nul(FAIL(c, "TYPE_MISMATCH", "elim: the motive is on %s, so it needs %u case%s before the scrutinee; found %u%s", show(c, st), want, want == 1u ? "" : "s", found, tail));
+}
+
 /* elim P c1 .. cn x (restrict-lang USER ruling S4, bylaw-lang S1 U4a):
    the dependent eliminator of Sum A B (two cases) and Unit (one case),
    with the motive P : X -> Type k and the type P x. Nat, List, Option,
@@ -764,6 +780,7 @@ static const Core *rule_elim(Call *k) {
   const Value *st = elim_domain(c, k->args, k->argc);
   const Value *pt = NULL;
   const Value *pv;
+  const Value *at = NULL;
   const Core *cores[4] = {NULL, NULL, NULL, NULL};
   const Core *s;
   uint32_t want;
@@ -789,17 +806,30 @@ static const Core *rule_elim(Call *k) {
   if (d != 0u || (!val_is(st, OP_SUM) && !val_is(st, OP_UNIT)))
     return nul(FAIL(c, "TYPE_MISMATCH", "elim needs a motive on Sum A B or Unit, found a motive of type %s", show(c, pt)));
   want = val_is(st, OP_SUM) ? 2u : 1u;
+  pv = here(c, cores[0]);
   if (k->argc < want + 2u) {
     /* S2 U6 R2: with too few arguments no extra one follows the scrutinee,
-       so the last argument is the scrutinee; its type fault comes first. */
+       so the last argument is the scrutinee; its type fault comes first.
+       S3 U7 (S2 carry (c)): a last argument that does not check against
+       the motive domain but checks as the case at its position shows that
+       the call omits the scrutinee. */
+    if (k->argc >= 2u && try_check(c, k->args[k->argc - 1u], st) == NULL &&
+        try_check(c, k->args[k->argc - 1u], elim_case(c, pv, st, k->argc - 2u)) != NULL)
+      return elim_count(c, st, want, k->argc - 1u, " and no scrutinee");
     if (k->argc >= 2u && check(c, k->args[k->argc - 1u], st) == NULL)
       return NULL;
-    return nul(FAIL(c, "TYPE_MISMATCH", "elim: the motive is on %s, so it needs %u cases before the scrutinee; found %u", show(c, st), want, k->argc >= 2u ? k->argc - 2u : 0u));
+    return elim_count(c, st, want, k->argc >= 2u ? k->argc - 2u : 0u, "");
   }
+  /* S3 U7 (S2 carry (b)): extra arguments are legal, so with a motive on
+     Unit the argument after the case is the scrutinee. When it is not a
+     Unit and the next argument is a Sum, the count text names the motive
+     domain. */
+  if (want == 1u && k->argc >= 4u && try_check(c, k->args[2u], st) == NULL &&
+      try_infer(c, k->args[3u], &at) != NULL && val_is(at, OP_SUM))
+    return elim_count(c, st, want, 2u, "");
   s = check(c, k->args[want + 1u], st);
   if (s == NULL)
     return NULL;
-  pv = here(c, cores[0]);
   for (i = 0; i < want && cores[i] != NULL; i++)
     cores[i + 1u] = check(c, k->args[i + 1u], elim_case(c, pv, st, i));
   if (cores[want] == NULL)
@@ -2099,18 +2129,44 @@ int check_program(Arena *arena, const DeclList *decls, Machine *m, Diag *diag) {
   return 1;
 }
 
+/* S3 U6a part c: the entry kind of the type T into *OUT. Returns 1, or 0 when
+   T is not Nat, Flag, U256 or Addr. */
+static int entry_kind(const Value *t, EntryKind *out) {
+  static const Op ops[4] = {OP_NAT, OP_FLAG, OP_U256, OP_ADDR};
+  static const EntryKind kinds[4] = {ENTRY_NAT, ENTRY_FLAG, ENTRY_U256, ENTRY_ADDR};
+  size_t i;
+  for (i = 0; i < 4u; i++) {
+    if (val_is(t, ops[i])) {
+      *out = kinds[i];
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* S3 U6a part c: 1 for a U256 or Addr kind. */
+static int kind_is_word(EntryKind kind) {
+  switch (kind) {
+  case ENTRY_NAT:
+  case ENTRY_FLAG:
+    return 0;
+  case ENTRY_U256:
+  case ENTRY_ADDR:
+    return 1;
+  }
+  return 0;
+}
+
 int entry_of(Machine *m, const Value *type, Entry *out) {
   const Value *t = type;
   memset(out, 0, sizeof *out);
   while (t != NULL && t->kind == VAL_PI && out->param_count < ENTRY_PARAMS_MAX) {
-    if (!val_is(t->dom, OP_NAT) && !val_is(t->dom, OP_FLAG))
+    if (!entry_kind(t->dom, &out->param_kind[out->param_count]))
       return 0;
-    out->param_flag[out->param_count] = val_is(t->dom, OP_FLAG);
     t = closure_apply(m, t, val_var(m, out->param_count));
     out->param_count++;
   }
-  out->result_flag = val_is(t, OP_FLAG);
-  return val_is(t, OP_NAT) || val_is(t, OP_FLAG);
+  return entry_kind(t, &out->result_kind);
 }
 
 static int parse_u64(const char *s, uint64_t *out) {
@@ -2128,14 +2184,68 @@ static int parse_u64(const char *s, uint64_t *out) {
   return 1;
 }
 
+/* S3 U6a part c (c1): the value of the digit C in BASE, or -1. */
+static int arg_digit(char c, uint32_t base) {
+  static const char digits[] = "0123456789abcdef";
+  if (c >= 'A' && c <= 'F') c = (char)(c - 'A' + 'a');
+  const char *p = c == '\0' ? NULL : strchr(digits, c);
+  return p != NULL && (uint32_t)(p - digits) < base ? (int)(p - digits) : -1;
+}
+
+/* S3 U6a part c (c1): a U256 argument is the text of a U256 literal (decimal
+   digits and u, or 0x, 1 to 64 hex digits and u). An Addr argument is 0x and
+   40 hex digits. Else EVAL_ARGS. */
+static const Value *word_arg(Machine *m, const char *text, EntryKind kind) {
+  size_t len = strlen(text);
+  int hex = len > 2u && text[0] == '0' && text[1] == 'x';
+  int tail = len > 0u && text[len - 1u] == 'u';
+  size_t start = hex ? 2u : 0u;
+  size_t end = len - (tail ? 1u : 0u);
+  uint32_t base = hex ? 16u : 10u;
+  int ok = kind == ENTRY_ADDR ? (hex && !tail && end - start == 40u) : (tail && end > start && (!hex || end - start <= 64u));
+  U256 *w = arena_alloc(m->arena, sizeof *w);
+  size_t i;
+  if (w == NULL) {
+    diag_fail(m->diag, "OOM", m->def, "out of memory");
+    return NULL;
+  }
+  u256_from_u64(w, 0);
+  for (i = start; i < end && ok; i++)
+    ok = arg_digit(text[i], base) >= 0 && u256_scale_add(w, base, (uint32_t)arg_digit(text[i], base));
+  if (!ok) {
+    diag_fail(m->diag, "EVAL_ARGS", m->def, "'%s' is not a %s", text,
+              kind == ENTRY_ADDR ? "Addr (0x and 40 hex digits)" : "U256 (digits and u, or 0x, 1 to 64 hex digits and u)");
+    return NULL;
+  }
+  return val_word(m, kind == ENTRY_ADDR ? WORD_ADDR : WORD_U256, w);
+}
+
 /* An entry argument: a Nat in decimal, or a Flag as 0 or 1. */
-static const Value *entry_arg(Machine *m, const char *text, int is_flag) {
+static const Value *entry_arg(Machine *m, const char *text, EntryKind kind) {
   uint64_t n = 0;
+  int is_flag = kind == ENTRY_FLAG;
+  if (kind_is_word(kind))
+    return word_arg(m, text, kind);
   if (!parse_u64(text, &n) || (is_flag && n > 1u)) {
     diag_fail(m->diag, "EVAL_ARGS", m->def, "'%s' is not a %s", text, is_flag ? "Flag (0 or 1)" : "Nat (0 to 2^64-1)");
     return NULL;
   }
   return is_flag ? val_make(m, n == 1u ? OP_FLAG_YES : OP_FLAG_NO, 0, 0, NULL, NULL, NULL) : val_nat(m, n);
+}
+
+/* Prints the normal form of V: a definition that is not an entry, or an entry
+   with a U256 or Addr result (S3 U6a part c: the text `...u` or `0x...`).
+   Returns 0, or 1 after a diagnostic. */
+static int print_normal(Machine *m, const char *name, const Value *v, FILE *out) {
+  char *buf = arena_alloc(m->arena, PRINT_MAX);
+  if (buf == NULL)
+    return diag_fail(m->diag, "OOM", name, "out of memory") + 1;
+  if (!value_print(m, NULL, 0, v, buf, PRINT_MAX)) {
+    diag_fail(m->diag, "EVAL_PRINT", name, "the normal form exceeds the printer limits");
+    return 1;
+  }
+  fprintf(out, "%s\n", buf);
+  return 0;
 }
 
 static int print_result(Machine *m, const char *name, const Value *v, FILE *out, FILE *err) {
@@ -2144,10 +2254,6 @@ static int print_result(Machine *m, const char *name, const Value *v, FILE *out,
   case VAL_NAT:
     fprintf(out, "%llu\n", (unsigned long long)v->nat);
     return 0;
-  case VAL_TRAP:
-    /* S2 U5: check_traps refuses each open obligation before eval, so no
-       trap value comes here (the VAL_TRAP kind goes in S3). */
-    return diag_fail(m->diag, "INTERNAL", name, "the evaluator found a trap, which the checker refuses") + 1;
   case VAL_OP:
     if (val_is(v, OP_FLAG_YES) || val_is(v, OP_FLAG_NO)) {
       fprintf(out, "%d\n", val_is(v, OP_FLAG_YES));
@@ -2172,7 +2278,6 @@ int eval_command(Machine *m, const char *name, char *const *args, int arg_count,
   uint32_t d = find_def(m, name);
   Entry entry;
   const Value *v;
-  char *buf;
   uint32_t i;
   m->def = name;
   if (d == NO_DEF) {
@@ -2186,28 +2291,19 @@ int eval_command(Machine *m, const char *name, char *const *args, int arg_count,
     diag_fail(m->diag, "EVAL_ARGS", name, "the definition is not an entry, so it takes no arguments");
     return 2;
   }
-  if (!entry_of(m, m->defs[d].type, &entry)) {
-    buf = arena_alloc(m->arena, PRINT_MAX);
-    if (buf == NULL)
-      return diag_fail(m->diag, "OOM", name, "out of memory") + 1;
-    if (!value_print(m, NULL, 0, v, buf, PRINT_MAX)) {
-      diag_fail(m->diag, "EVAL_PRINT", name, "the normal form exceeds the printer limits");
-      return 1;
-    }
-    fprintf(out, "%s\n", buf);
-    return 0;
-  }
+  if (!entry_of(m, m->defs[d].type, &entry))
+    return print_normal(m, name, v, out);
   if ((uint32_t)arg_count != entry.param_count) {
     diag_fail(m->diag, "EVAL_ARGS", name, "the entry takes %u arguments, found %d", entry.param_count, arg_count);
     return 2;
   }
   for (i = 0; i < entry.param_count && v != NULL; i++) {
-    const Value *arg = entry_arg(m, args[i], entry.param_flag[i]);
+    const Value *arg = entry_arg(m, args[i], entry.param_kind[i]);
     v = arg == NULL ? NULL : apply_value(m, v, arg);
   }
   if (v == NULL)
     return strcmp(m->diag->code != NULL ? m->diag->code : "", "EVAL_ARGS") == 0 ? 2 : 1;
-  return print_result(m, name, v, out, err);
+  return kind_is_word(entry.result_kind) ? print_normal(m, name, v, out) : print_result(m, name, v, out, err);
 }
 
 /* bylaw-lang S2 U1b: the interval pass (bylaw-lang-work/s2/u1/DESIGN.md
@@ -2215,7 +2311,7 @@ int eval_command(Machine *m, const char *name, char *const *args, int arg_count,
    an application and a state word get the full range of their sort. The
    kind IV_NONE means no record: a reader takes the full range of the sort
    that it needs. The pass reports each open obligation of natAdd, natMul,
-   u256Add and toNat as `DEF: OP: open: HINT`. */
+   u256Add, u256Mul and toNat as `DEF: OP: open: HINT`. */
 typedef enum { IV_NONE, IV_NAT, IV_U256 } IvKind;
 
 typedef struct {
@@ -2254,6 +2350,7 @@ typedef int (*OblWordOp)(U256 *out, const U256 *a, const U256 *b);
 #define OBL_HINT_NAT_ADD "put the natAdd in the true branch of natAddOk on the same operands, or bound an operand with natLe"
 #define OBL_HINT_NAT_MUL "put the natMul in the true branch of natMulOk on the same operands, or bound an operand with natLe"
 #define OBL_HINT_U256_ADD "put the u256Add in the true branch of u256AddOk on the same operands, or bound an operand with u256Le"
+#define OBL_HINT_U256_MUL "put the u256Mul in the true branch of u256MulOk on the same operands, or bound an operand with u256Le"
 #define OBL_HINT_TO_NAT "bound the operand with u256Le against 18446744073709551615u"
 
 static Ival ivl_none(void) {
@@ -2325,8 +2422,6 @@ static int obl_eq(const Core *x, uint32_t dx, const Core *y, uint32_t dy, uint32
       return x->nat == y->nat;
     case CORE_WORD:
       return x->nat == y->nat && x->word != NULL && y->word != NULL && u256_cmp(x->word, y->word) == 0;
-    case CORE_TRAP:
-      return 1;
     case CORE_LAM:
       return obl_eq(x->b, dx, y->b, dy, inner + 1);
     case CORE_PI:
@@ -2529,6 +2624,7 @@ static Ival obl_op(Obl *o, const Core *k, uint32_t depth, const OblFact *facts) 
   if (two && k->op == OP_NAT_ADD) return obl_arith(o, k, depth, facts, IV_NAT, u256_add, OP_NAT_ADD_OK, "natAdd", OBL_HINT_NAT_ADD, a, b);
   if (two && k->op == OP_NAT_MUL) return obl_arith(o, k, depth, facts, IV_NAT, u256_mul, OP_NAT_MUL_OK, "natMul", OBL_HINT_NAT_MUL, a, b);
   if (two && k->op == OP_U256_ADD) return obl_arith(o, k, depth, facts, IV_U256, u256_add, OP_U256_ADD_OK, "u256Add", OBL_HINT_U256_ADD, a, b);
+  if (two && k->op == OP_U256_MUL) return obl_arith(o, k, depth, facts, IV_U256, u256_mul, OP_U256_MUL_OK, "u256Mul", OBL_HINT_U256_MUL, a, b);
   if (two && k->op == OP_NAT_SUB) return obl_sub(IV_NAT, a, b);
   if (two && k->op == OP_U256_SUB) return obl_sub(IV_U256, a, b);
   if (one && k->op == OP_TO_NAT) return obl_to_nat(o, a);
@@ -2547,7 +2643,6 @@ static Ival obl_walk(Obl *o, const Core *k, uint32_t depth, const OblFact *facts
   if (k == NULL) return v;
   switch (k->kind) {
     case CORE_VAR:
-    case CORE_TRAP:
     case CORE_UNIV:
       break;
     case CORE_GLOBAL:

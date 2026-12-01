@@ -1,0 +1,2 @@
+-- elim refuses a call that omits the scrutinee: the motive is on Sum Unit Unit, so two cases and then the scrutinee follow it (S3 U7, S2 carry (c)).
+def bad : Sum Unit Unit -> Unit := fun (s : Sum Unit Unit) => elim (fun (t : Sum Unit Unit) => Unit) (fun (a : Unit) => a) (fun (b : Unit) => b)

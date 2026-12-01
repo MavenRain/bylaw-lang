@@ -75,9 +75,8 @@ the host form of each former.
 | F6 | DONE with a host limit: a fold over a run-time tree refuses with `REFUSE_RUNTIME_TREE` | `active` folds a charter that is known at compile time | none |
 | F9 | DONE with a host limit: a function value at run time refuses with `REFUSE_RUNTIME_CLOSURE` | The entries are first order | none |
 
-One deviation from R1: `formers/tcc-wasm.md` keeps the trap flags of
-erased proofs. R1 removes them (`docs/PLAN.md` section 2, T-2; O1; slice
-S3).
+No deviation from R1 is left: slice S3 removed the trap flags of erased
+proofs (`docs/PLAN.md` section 2, T-2; O1).
 
 ## 4. Structures
 
@@ -123,12 +122,13 @@ no-overflow or bound obligation, or it refuses with `REFUSE_TRAP` (S2 U5).
 | Operation | Type | Meaning (design section) |
 |---|---|---|
 | `u256Add` | `U256 -> U256 -> U256` | The sum. Trap in restrict-lang past 2^256 - 1; `u256AddOk a b` discharges it. |
+| `u256Mul` | `U256 -> U256 -> U256` | The product. Trap in restrict-lang past 2^256 - 1; `u256MulOk a b` discharges it. |
 | `u256Sub` | `U256 -> U256 -> U256` | The difference; it stops at 0. |
 | `u256Eq`, `u256Le` | `U256 -> U256 -> Flag` | Equal; less than or equal. |
 | `toU256` | `Nat -> U256` | The only conversion into `U256`. |
 | `toNat` | `U256 -> Nat` | Trap in restrict-lang above 2^64 - 1; a bound (a `u256Le` branch or a closed term) discharges it. |
 | `natAddOk`, `natMulOk` | `Nat -> Nat -> Flag` | `flagYes` when the sum or the product fits in 2^64 - 1. In the true branch of `flagIf` it discharges the obligation of `natAdd` or `natMul` on the same operands (S2 U5). |
-| `u256AddOk`, `u256MulOk` | `U256 -> U256 -> Flag` | The same for 2^256 - 1. The Wasm target refuses them with `REFUSE_WORD` until S3. |
+| `u256AddOk`, `u256MulOk` | `U256 -> U256 -> Flag` | The same for 2^256 - 1. Both lower on Wasm (S3). |
 | `addrEq` | `Addr -> Addr -> Flag` | Equal addresses. |
 | `addrToU256` | `Addr -> U256` | The address as the low 160 bits. |
 | `mapEmpty`, `mapGet`, `mapSet` | `Map K V`; `Map K V -> K -> V`; `Map K V -> K -> V -> Map K V` | The keyed map. `mapOf` is the print form. |
@@ -162,13 +162,18 @@ precompile calls. Eval computes the curve operations in C (U6).
 S1 does not change the target. The tcc-wasm module today
 (`docs/host/README.md`, entries and layout):
 
-- An entry is a top-level definition of type `Nat` or `Flag`, or a first
-  order function from `Nat` and `Flag` arguments to `Nat` or `Flag`. It is
-  exported by its name. Each parameter and the result is an i64.
+- An entry is a top-level definition of type `Nat`, `Flag`, `U256` or
+  `Addr`, or a first order function from arguments of these types to a
+  result of these types. It is exported by its name. A `Nat` or `Flag`
+  parameter is an i64; a `U256` or `Addr` parameter is four i64
+  parameters, limb 0 first (O8, Q-S3-14). Each entry has two i64
+  results, the status and the value (Q-S3-13); a word result is a
+  pointer into the exported memory, good until the next call.
 - Compilation is partial evaluation of each entry body. Types and
-  universes erase. Proofs erase, but their trap flags stay until S3.
-- One memory (at most 16384 pages) and one heap pointer global. A heap
-  block is a tag, then a word and a flag for each field.
+  universes erase. Proofs erase, with no trap flag (S3).
+- One fixed memory with no `memory.grow`, and one heap pointer global. The
+  memory export is `memory`, or `$memory` if an entry is named `memory`.
+  A heap block is a tag, then one word for each field.
 
 An instance is a top-level definition whose type is a data type (F14).
 
@@ -178,12 +183,13 @@ An instance is a top-level definition whose type is a data type (F14).
 | `Flag` | 0 or 1 in an i64 |
 | A data type | a heap block: the tag, then the fields |
 | `U256` | four i64 limbs (O8, slice S3) |
-| `Addr`, `Map K V` | slice S3 (open) |
-| Entry result | the entry sum of `docs/PLAN.md` section 2 (slices S2, S4) |
+| `Addr` | four i64 limbs, as `U256` (slice S3) |
+| `Map K V` | open (`REFUSE_MAP`) |
+| Entry result | two i64 results, the status and the value: 0 `ok`, 1 `refused` (slice S3); 2 `Underfunded` (slice S4) |
 
-Until S3, lowering refuses a run-time word with `REFUSE_WORD`, a run-time
-map with `REFUSE_MAP` and an `elim` on a run-time value with
-`REFUSE_ELIM` (HOST-LIMIT).
+Lowering refuses the G1, `hash`, EC and zk operations with `REFUSE_WORD`
+until S6 (Q-S3-15 (a)), a run-time map with `REFUSE_MAP` and an `elim`
+on a run-time value with `REFUSE_ELIM` (HOST-LIMIT).
 
 The exports of `docs/PLAN.md` section 5 come in S5 and S6.
 
@@ -197,8 +203,8 @@ line 6; they do not apply here, because bylaw-lang links no library.
 The facts of `probe/CAPABILITY.md` that set the design: a program is one
 file; `natAdd` and `natMul` trapped on u64 overflow and the evaluator
 printed `trap` (S2 U5: the checker now refuses each open obligation with
-`REFUSE_TRAP`); the module grows its memory and can trap at
-`unreachable`. These facts are the trap sites of `docs/PLAN.md` section 2.
+`REFUSE_TRAP`); the module grew its memory and could trap (S3: a fixed
+memory and no trap opcode). These facts are the trap sites of `docs/PLAN.md` section 2.
 
 The checks on the output (`test/gate.sh`): each module passes
 `wasm-validate` and `wasm-objdump -x`; the differential grid compares the

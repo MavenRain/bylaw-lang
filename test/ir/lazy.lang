@@ -1,4 +1,6 @@
 -- A lazy trap in name only (S2 U4): each op sits in the true branch of its
 -- fit test, so no step traps; U5 drops the lazy purpose with the trap. The
 -- entry reads only the first field. `langc eval lazy 3` gives 3.
-def lazy : (n : Nat) -> Nat := fun (n : Nat) => first (fold (fun (p : Prod Nat Nat) => pair (flagIf (natAddOk (first p) 1) (natAdd (first p) 1) 0) (flagIf (natMulOk (second p) 18446744073709551615) (natMul (second p) 18446744073709551615) 0)) (pair 0 2) n)
+-- S3 U4: the fold sits in the true branch of a `natLe n 8` test, so the
+-- allocation bound pass gives the entry a constant heap bound.
+def lazy : (n : Nat) -> Nat := fun (n : Nat) => flagIf (natLe n 8) (first (fold (fun (p : Prod Nat Nat) => pair (flagIf (natAddOk (first p) 1) (natAdd (first p) 1) 0) (flagIf (natMulOk (second p) 18446744073709551615) (natMul (second p) 18446744073709551615) 0)) (pair 0 2) n)) 0

@@ -1,6 +1,8 @@
 entries addPrice 2 3 => 5
 entries addPrice 18446744073709551615 1 => 0
 entries scale 4294967296 4294967296 => 0
+entries dbl 9223372036854775807 => 18446744073709551614
+entries dbl 9223372036854775808 => 0
 entries discount 3 5 => 0
 entries cheap 100 => 1
 entries cheap 101 => 0

@@ -1,0 +1,2 @@
+-- elim refuses a motive on Unit with two cases and a Sum scrutinee: a motive on Unit needs one case before the scrutinee, so the count text names the motive domain (S3 U7, S2 carry (b)).
+def bad : Sum Unit Unit -> Unit := fun (s : Sum Unit Unit) => elim (fun (t : Unit) => Unit) (fun (a : Unit) => a) (fun (b : Unit) => b) s

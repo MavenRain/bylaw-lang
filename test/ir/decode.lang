@@ -1,0 +1,7 @@
+-- The total decode of the arguments (S3 U5, PLAN T-5, Q-S3-13). Each entry has
+-- two Flag parameters. On Wasm a Flag argument larger than 1 gives the typed
+-- refusal with the position of the first such argument: 1 or 3 for `mix`, 2 or
+-- 3 for `late`. `langc eval` refuses the same call with EVAL_ARGS.
+def mix : (f : Flag) -> (a : Nat) -> (g : Flag) -> Nat := fun (f : Flag) (a : Nat) (g : Flag) => flagIf f a (flagIf g 1 0)
+def late : (a : Nat) -> (f g : Flag) -> Nat := fun (a : Nat) (f g : Flag) => flagIf f a (flagIf g 1 0)
+def memory : U256 -> U256 := fun (x : U256) => x

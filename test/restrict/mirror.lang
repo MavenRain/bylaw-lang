@@ -43,7 +43,7 @@ def loses : U256 -> U256 -> Flag := fun (b : U256) (x : U256) => both (notF (u25
 -- A transfer. When f == t, no field changes. When x == 0, no count changes.
 def stepT : State -> Addr -> Addr -> U256 -> Entry State :=
   fun (s : State) (f : Addr) (t : Addr) (x : U256) =>
-    flagIf (u256AddOk (mapGet (bal s) t) x) (ok (makeState
+    flagIf (addrEq f t) (ok s) (flagIf (u256AddOk (mapGet (bal s) t) x) (ok (makeState
       (mapSet (mapSet (bal s) f (flagIf (addrEq f t) (mapGet (bal s) f) (u256Sub (mapGet (bal s) f) x)))
         t (flagIf (addrEq f t) (mapGet (bal s) t) (u256Add (mapGet (bal s) t) x)))
       (dec (inc (holders s) (both (notF (addrEq f t)) (gains (mapGet (bal s) t) x)))
@@ -51,20 +51,20 @@ def stepT : State -> Addr -> Addr -> U256 -> Entry State :=
       (drop (bump (holdersIn s) (clsCode s t) (both (notF (addrEq f t)) (gains (mapGet (bal s) t) x)))
         (clsCode s f) (both (notF (addrEq f t)) (loses (mapGet (bal s) f) x)))
       (lockEnd s) (bound s)))
-      (refused 2)
+      (refused 2))
 
 -- A mint. A mint of x > 0 moves the lock end of t to the later of the two
 -- times (Q7 (a)). A mint of 0 changes nothing.
 def stepM : State -> Env -> Addr -> U256 -> Entry State :=
   fun (s : State) (e : Env) (t : Addr) (x : U256) =>
-    flagIf (u256AddOk (mapGet (bal s) t) x) (flagIf (natAddOk (now e) lockD) (ok (makeState
+    flagIf (u256Eq x 0u) (ok s) (flagIf (u256AddOk (mapGet (bal s) t) x) (flagIf (natAddOk (now e) lockD) (ok (makeState
       (mapSet (bal s) t (u256Add (mapGet (bal s) t) x))
       (inc (holders s) (gains (mapGet (bal s) t) x))
       (bump (holdersIn s) (clsCode s t) (gains (mapGet (bal s) t) x))
       (mapSet (lockEnd s) t (flagIf (u256Eq x 0u) (mapGet (lockEnd s) t) (later (mapGet (lockEnd s) t) (natAdd (now e) lockD))))
       (bound s)))
       (refused 2))
-      (refused 2)
+      (refused 2))
 
 -- A burn.
 def stepB : State -> Addr -> U256 -> Entry State :=
@@ -150,6 +150,11 @@ def lockNoTransferIn : Eq Nat (mapGet (lockEnd (stepS s2 e0 (transfer alice caro
 -- S2 U2 fit test: alice holds 2^256 - 1, so a mint of 1u does not fit (refused 2).
 def sMax : State := stepS init e0 (mint alice 115792089237316195423570985008687907853269984665640564039457584007913129639935u)
 def fitMint : Entry (Prod State (List Out)) := created e0 sMax alice 1u
+-- S3 U0 (Q-S3-7 (a)). Finding A: a self-transfer changes nothing, also when
+-- bal + x does not fit. Finding B: a zero mint changes nothing, also when
+-- now + lockD does not fit. Before the fix, each gave refused 2.
+def selfMax : Entry State := stepT sMax alice alice 1u
+def zeroLate : Entry State := stepM s1 (makeEnv 18446744073709551615 0u testToken selfAddr) alice 0u
 
 -- The script replay.
 def envAt : Nat -> U256 -> Addr -> Env := fun (n : Nat) (b : U256) (c : Addr) => makeEnv n b c selfAddr

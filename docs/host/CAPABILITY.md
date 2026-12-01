@@ -26,12 +26,12 @@ on 2026-10-08 on AArch64 Darwin.
 
 - `Nat` is an unsigned 64-bit integer. The lexer refuses a literal larger
   than 18446744073709551615 (`test/parse/nat-range.lang`).
-- `natAdd` and `natMul` trap on overflow. `natSub` stops at 0. A trap is
-  lazy: it stops a computation only when the computation needs it.
-  `README.md` gives the rule and the reason.
+- `natAdd` and `natMul` have a no-overflow obligation: the checker
+  discharges it or refuses the program with `REFUSE_TRAP` (rule R1).
+  `natSub` stops at 0. `README.md` gives the rule.
 - There is no text type. The lexer refuses `"` (`test/parse/string.lang`).
-- On Wasm, each value is a word and a trap flag. Only the entry result
-  is strict.
+- On Wasm, each value is one word, with no trap flag. The module has no
+  trap opcode (the scan row of the gate).
 
 ## Overflow tests on Wasm
 
@@ -42,10 +42,8 @@ on 2026-10-08 on AArch64 Darwin.
   b <= floor((2^64 - 1) / a). For a = 0 the product is 0, and the test
   gives 0 for each b.
 - `SUB` is `select(a - b, 0, a >= b)`.
-- The differential grid holds the edge values (`test/grid.awk:8`). Node
-  and `langc eval` agree: `scale 4294967296 4294967296` is `trap`,
-  `scale 4294967295 4294967297` is 18446744073709551615, and
-  `addPrice 18446744073709551615 1` is `trap`.
+- The differential grid holds the edge values (`test/grid.awk`). Node
+  and `langc eval` agree on each of the 1651 cases.
 
 ## Limits
 
@@ -71,7 +69,7 @@ on 2026-10-08 on AArch64 Darwin.
 
 ## Measured numbers
 
-- `make check` runs 813 differential cases on 13 modules, with
+- `make check` runs 1651 differential cases on 14 modules, with
   0 mismatches.
 - `langc build examples/entries.lang` writes a module of 1366 bytes for ten
   entries.

@@ -39,6 +39,8 @@ event-proj.lang NAME_UNKNOWN
 elim-case-count.lang TYPE_MISMATCH
 elim-case-type.lang TYPE_MISMATCH
 elim-motive-dom.lang TYPE_MISMATCH
+elim-no-scrutinee.lang TYPE_MISMATCH
+elim-reverse.lang TYPE_MISMATCH
 rules-no-dec.lang TYPE_MISMATCH
 hash-type.lang TYPE_MISMATCH
 ecadd-type.lang TYPE_MISMATCH

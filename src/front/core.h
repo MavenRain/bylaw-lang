@@ -2,11 +2,12 @@
 
    The checker (front/check.c) writes core terms. Evaluation is normalization
    by evaluation: each value is a normal form. A neutral value (VAL_VAR,
-   VAL_APP, VAL_STUCK) is stuck on a variable. A trap (a Nat overflow) is a
-   value too. It goes up through each strict position (a Nat operation, the
-   scrutinee of an eliminator, the function of an application) and nowhere
-   else. So the evaluator and the residual program agree: a trap that no
-   strict position reads does not stop the program. */
+   VAL_APP, VAL_STUCK) is stuck on a variable or on an overflow. There is no
+   trap value (S3 U2, Q-S3-1 (a) and Q-S3-9). A closed natAdd, natMul, U256
+   operation or toNat that overflows stays a stuck operation (VAL_STUCK with
+   its arguments), as an open one does. The type check continues, and
+   check_traps (front/check.c) then refuses the obligation with REFUSE_TRAP.
+   flagIf evaluates only the branch that its flag selects. */
 #ifndef LANG_FRONT_CORE_H
 #define LANG_FRONT_CORE_H
 
@@ -71,7 +72,7 @@ typedef enum {
   /* bylaw-lang S2 U1a: the fit tests natAddOk x y, natMulOk x y (Nat Nat)
      and u256AddOk x y, u256MulOk x y (U256 U256). flagYes when the sum or
      the product is at most 2^64 - 1 (Nat) or 2^256 - 1 (U256). The test
-     itself never traps; a trap argument goes up as in natEq. */
+     itself never overflows; a stuck argument blocks it as in natEq. */
   OP_NAT_ADD_OK,
   OP_NAT_MUL_OK,
   OP_U256_ADD_OK,
@@ -79,6 +80,7 @@ typedef enum {
   OP_FLAG_IF,
   OP_U256_ADD,
   OP_U256_SUB,
+  OP_U256_MUL, /* S3 U6b: u256Mul x y, the product; stuck past 2^256 - 1 */
   OP_U256_LE,
   OP_U256_EQ,
   OP_TO_U256,
@@ -123,7 +125,6 @@ typedef enum {
   CORE_GLOBAL, /* index: definition number */
   CORE_NAT,    /* nat */
   CORE_WORD,   /* word; nat is WORD_U256 or WORD_ADDR */
-  CORE_TRAP,   /* an overflow; only quote writes it */
   CORE_UNIV,   /* Type nat */
   CORE_LAM,    /* fun name => b, with an optional type annotation a */
   CORE_PI,     /* (name : a) -> b */
@@ -153,7 +154,6 @@ struct Core {
 typedef enum {
   VAL_NAT,
   VAL_WORD, /* nat is WORD_U256 or WORD_ADDR */
-  VAL_TRAP,
   VAL_UNIV,
   VAL_LAM,
   VAL_PI,
@@ -161,7 +161,7 @@ typedef enum {
   VAL_OP,   /* a canonical value or a type */
   VAL_VAR,  /* neutral: a variable at a de Bruijn level */
   VAL_APP,  /* neutral: a neutral function applied to a value */
-  VAL_STUCK /* neutral: an operation with a neutral scrutinee */
+  VAL_STUCK /* neutral: an operation with a neutral scrutinee, or one that overflows */
 } ValKind;
 
 typedef struct Value Value;

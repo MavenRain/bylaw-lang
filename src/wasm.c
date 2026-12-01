@@ -2,12 +2,12 @@
 
    Module layout:
    - Function 0 is the internal allocator `alloc (bytes : i32) -> i64`. It
-     bumps the mutable i64 global 0 (the heap pointer) over memory 0. When a
-     block does not fit, it grows the memory. When the memory cannot grow (the
-     maximum is WASM_MAX_PAGES), it traps.
-   - Function 1 + K is IR entry K, exported as its name. Each parameter and the
-     result is an i64. Each entry first resets the heap pointer to 0, and it
-     traps on a Flag argument larger than 1.
+     bumps the mutable i64 global 0 (the heap pointer) over memory 0. Each
+     block fits: the memory holds the largest heap bound of the entries (the
+     allocation bound pass, src/bound.c). The memory does not grow.
+   - Function 1 + K is IR entry K, exported as its name. Each entry resets the
+     heap pointer to 0 and returns a status and value. Invalid Flag and Addr
+     arguments receive a typed refusal.
    - A word is 8 bytes. Word K of the block at address A is at A + 8K.
 
    Each entry has three i64 scratch locals after the IR locals: S and S + 1
@@ -24,11 +24,9 @@
 
 #include "target.h"
 
-#define WASM_MAX_PAGES 16384u /* 1 GiB, the arena limit of langc eval */
 #define WASM_DEPTH_MAX 2000u
 
 enum {
-  OP_UNREACHABLE = 0x00,
   OP_BLOCK = 0x02,
   OP_LOOP = 0x03,
   OP_IF = 0x04,
@@ -47,11 +45,8 @@ enum {
   OP_GLOBAL_SET = 0x24,
   OP_I64_LOAD = 0x29,
   OP_I64_STORE = 0x37,
-  OP_MEMORY_SIZE = 0x3F,
-  OP_MEMORY_GROW = 0x40,
   OP_I32_CONST = 0x41,
   OP_I64_CONST = 0x42,
-  OP_I32_EQ = 0x46,
   OP_I64_EQZ = 0x50,
   OP_I64_EQ = 0x51,
   OP_I64_LT_U = 0x54,
@@ -62,8 +57,6 @@ enum {
   OP_I64_SUB = 0x7D,
   OP_I64_MUL = 0x7E,
   OP_I64_DIV_U = 0x80,
-  OP_I64_OR = 0x84,
-  OP_I64_SHL = 0x86,
   OP_I64_SHR_U = 0x88,
   OP_I32_WRAP_I64 = 0xA7,
   OP_I64_EXTEND_I32_U = 0xAD,
@@ -88,9 +81,14 @@ typedef struct {
   FILE *out;
   size_t count;
   FILE *err;
+  uint32_t base; /* S3 U6a part c (D6): the Wasm local of IR local 0 */
 } Sink;
 
 typedef int (*Part)(Sink *s, const void *arg);
+
+/* The first result of each entry is the status (Q-S3-13). The second result
+   is the value of the entry (WASM_OK) or the refusal code (WASM_REFUSED). */
+enum { WASM_OK = 0, WASM_REFUSED = 1 };
 
 const char target_name[] = "wasm";
 
@@ -125,7 +123,7 @@ static int put_name(Sink *s, const char *name) {
 
 /* Writes the byte size of PART, then PART. */
 static int sized(Sink *s, Part part, const void *arg) {
-  Sink count = {NULL, 0, s->err};
+  Sink count = {NULL, 0, s->err, 0};
   return part(&count, arg) && put_uleb(s, count.count) && part(s, arg);
 }
 
@@ -133,8 +131,11 @@ static int section(Sink *s, unsigned id, Part part, const void *arg) {
   return put_byte(s, id) && sized(s, part, arg);
 }
 
+/* S3 U6a part c (D6): the index of a local instruction is relative to the
+   base of the sink (0 except in the body of an entry with a word parameter). */
 static int op2(Sink *s, unsigned op, uint64_t imm) {
-  return put_byte(s, op) && put_uleb(s, imm);
+  int local = op == OP_LOCAL_GET || op == OP_LOCAL_SET || op == OP_LOCAL_TEE;
+  return put_byte(s, op) && put_uleb(s, local ? imm + s->base : imm);
 }
 
 static int i64_const(Sink *s, uint64_t v) {
@@ -161,6 +162,36 @@ static int operands(Sink *s, uint32_t t) {
   return op2(s, OP_LOCAL_SET, t + 1u) && op2(s, OP_LOCAL_SET, t);
 }
 
+/* IR_OP_MUL_HIGH (S3 U6b) from 32-bit halves of the scratch locals T (a) and
+   T + 1 (b), with i64.shr_u, i64.mul, i64.sub and i64.add only: no trap
+   opcode. The high half of local X: x >> 32. */
+static int half_hi(Sink *s, uint32_t x) {
+  return op2(s, OP_LOCAL_GET, x) && i64_const(s, 32) && put_byte(s, OP_I64_SHR_U);
+}
+
+/* The low half of local X: x - (x >> 32) * 2^32. */
+static int half_lo(Sink *s, uint32_t x) {
+  return op2(s, OP_LOCAL_GET, x) && half_hi(s, x) && i64_const(s, 4294967296u) && put_byte(s, OP_I64_MUL) &&
+         put_byte(s, OP_I64_SUB);
+}
+
+/* Half I of a times half J of b (1 the high half, 0 the low half); below 2^64. */
+static int half_mul(Sink *s, uint32_t t, int i, int j) {
+  return (i ? half_hi(s, t) : half_lo(s, t)) && (j ? half_hi(s, t + 1u) : half_lo(s, t + 1u)) &&
+         put_byte(s, OP_I64_MUL);
+}
+
+/* The high 32 bits of half_mul (I, J). */
+static int prod_hi(Sink *s, uint32_t t, int i, int j) {
+  return half_mul(s, t, i, j) && i64_const(s, 32) && put_byte(s, OP_I64_SHR_U);
+}
+
+/* The low 32 bits of half_mul (I, J): p - (p >> 32) * 2^32, p computed two times. */
+static int prod_lo(Sink *s, uint32_t t, int i, int j) {
+  return half_mul(s, t, i, j) && prod_hi(s, t, i, j) && i64_const(s, 4294967296u) && put_byte(s, OP_I64_MUL) &&
+         put_byte(s, OP_I64_SUB);
+}
+
 static int emit_op(Sink *s, IrOp op, uint32_t t) {
   switch (op) {
     case IR_OP_ADD:
@@ -184,8 +215,14 @@ static int emit_op(Sink *s, IrOp op, uint32_t t) {
       return operands(s, t) && op2(s, OP_LOCAL_GET, t + 1u) && i64_const(s, ~(uint64_t)0) && i64_const(s, 1) &&
              op2(s, OP_LOCAL_GET, t) && op2(s, OP_LOCAL_GET, t) && put_byte(s, OP_I64_EQZ) && put_byte(s, OP_SELECT) &&
              put_byte(s, OP_I64_DIV_U) && put_byte(s, OP_I64_GT_U) && put_byte(s, OP_I64_EXTEND_I32_U);
-    case IR_OP_OR:
-      return put_byte(s, OP_I64_OR);
+    case IR_OP_MUL_HIGH:
+      /* With a = a1 2^32 + a0 and b = b1 2^32 + b0: a1 b1 + (a0 b1 >> 32) +
+         (a1 b0 >> 32) + (((a0 b0 >> 32) + lo(a0 b1) + lo(a1 b0)) >> 32). Each
+         step is below 2^64, so no step wraps. */
+      return operands(s, t) && half_mul(s, t, 1, 1) && prod_hi(s, t, 0, 1) && put_byte(s, OP_I64_ADD) &&
+             prod_hi(s, t, 1, 0) && put_byte(s, OP_I64_ADD) && prod_hi(s, t, 0, 0) && prod_lo(s, t, 0, 1) &&
+             put_byte(s, OP_I64_ADD) && prod_lo(s, t, 1, 0) && put_byte(s, OP_I64_ADD) && i64_const(s, 32) &&
+             put_byte(s, OP_I64_SHR_U) && put_byte(s, OP_I64_ADD);
   }
   return 0;
 }
@@ -201,6 +238,9 @@ static int emit_expr(Sink *s, const IrExpr *e, uint32_t t, unsigned depth) {
       return emit_expr(s, e->left, t, depth + 1u) && emit_expr(s, e->right, t, depth + 1u) && emit_op(s, e->op, t);
     case IR_EXPR_LOAD:
       return emit_expr(s, e->left, t, depth + 1u) && put_byte(s, OP_I32_WRAP_I64) && memarg(s, OP_I64_LOAD, e->field);
+    case IR_EXPR_CELLS: /* bytes >> 3 = words; words * 2863311531 >> 33 = words / 3 (words < 2^32) */
+      return op2(s, OP_GLOBAL_GET, 0) && i64_const(s, 3) && put_byte(s, OP_I64_SHR_U) && i64_const(s, 2863311531u) &&
+             put_byte(s, OP_I64_MUL) && i64_const(s, 33) && put_byte(s, OP_I64_SHR_U);
   }
   return 0;
 }
@@ -218,23 +258,25 @@ static int emit_alloc(Sink *s, const IrStmt *st, uint32_t t, unsigned depth) {
   return ok && op2(s, OP_LOCAL_GET, t + 2u) && op2(s, OP_LOCAL_SET, st->local);
 }
 
-/* Blocks: exit, trap, then arm n - 1 down to arm 0 (the innermost). br_table
+/* Blocks: exit, then arm n - 1 down to arm 0 (the innermost). br_table
    label k ends the block of arm k, so the code of arm k follows. A value of
-   n or more takes label n, the trap block. After arm k, label n - k is the
-   exit block. */
+   n - 1 or more takes the default label n - 1, the last arm, so no value
+   traps. After arm k, label n - 1 - k is the exit block. A switch with no
+   arm has no code. */
 static int emit_switch(Sink *s, const IrStmt *st, uint32_t t, unsigned depth) {
   size_t k;
   size_t n = st->arm_count;
-  int ok = put_byte(s, OP_BLOCK) && put_byte(s, TYPE_EMPTY) && put_byte(s, OP_BLOCK) && put_byte(s, TYPE_EMPTY);
+  int ok = n > 0 && put_byte(s, OP_BLOCK) && put_byte(s, TYPE_EMPTY);
+  if (n == 0) return 1;
   for (k = 0; k < n && ok; k++) ok = put_byte(s, OP_BLOCK) && put_byte(s, TYPE_EMPTY);
   ok = ok && emit_expr(s, st->expr, t, depth + 1u) && op2(s, OP_LOCAL_TEE, t) && put_byte(s, OP_I32_WRAP_I64) &&
-       i32_const(s, n) && op2(s, OP_LOCAL_GET, t) && i64_const(s, n) && put_byte(s, OP_I64_LT_U) &&
-       put_byte(s, OP_SELECT) && op2(s, OP_BR_TABLE, n);
-  for (k = 0; k <= n && ok; k++) ok = put_uleb(s, k);
+       i32_const(s, n - 1u) && op2(s, OP_LOCAL_GET, t) && i64_const(s, n - 1u) && put_byte(s, OP_I64_LT_U) &&
+       put_byte(s, OP_SELECT) && op2(s, OP_BR_TABLE, n - 1u);
+  for (k = 0; k < n && ok; k++) ok = put_uleb(s, k);
   for (k = 0; k < n && ok; k++) {
-    ok = put_byte(s, OP_END) && emit_block(s, &st->arms[k], t, depth + 1u) && op2(s, OP_BR, n - k);
+    ok = put_byte(s, OP_END) && emit_block(s, &st->arms[k], t, depth + 1u) && op2(s, OP_BR, n - 1u - k);
   }
-  return ok && put_byte(s, OP_END) && put_byte(s, OP_UNREACHABLE) && put_byte(s, OP_END);
+  return ok && put_byte(s, OP_END);
 }
 
 /* counter := expr; then, at the top of each run, leave when counter = 0 or
@@ -266,10 +308,8 @@ static int emit_stmt(Sink *s, const IrStmt *st, uint32_t t, unsigned depth) {
       return emit_loop(s, st, 0, t, depth);
     case IR_STMT_WHILE:
       return emit_loop(s, st, 1, t, depth);
-    case IR_STMT_TRAP:
-      return put_byte(s, OP_UNREACHABLE);
-    case IR_STMT_RETURN:
-      return emit_expr(s, st->expr, t, depth + 1u) && put_byte(s, OP_RETURN);
+    case IR_STMT_RETURN: /* the two results: the status, then the value */
+      return i64_const(s, WASM_OK) && emit_expr(s, st->expr, t, depth + 1u) && put_byte(s, OP_RETURN);
   }
   return 0;
 }
@@ -281,38 +321,99 @@ static int emit_block(Sink *s, const IrBlock *b, uint32_t t, unsigned depth) {
   return ok;
 }
 
-/* alloc (bytes : i32) -> i64, local 1 = the new end:
-   old := heap; end := old + bytes; if end > memory bytes { grow by
-   ceil(end / 65536) - pages; trap on -1 }; heap := end; return old. */
+/* alloc (bytes : i32) -> i64: old := heap; heap := old + bytes; return old.
+   The block fits: the memory holds the largest heap bound of the entries (the
+   allocation bound pass, src/bound.c). No test, no growth and no trap. */
 static int part_alloc(Sink *s, const void *arg) {
   (void)arg;
-  return put_uleb(s, 1) && put_uleb(s, 1) && put_byte(s, TYPE_I64) && op2(s, OP_GLOBAL_GET, 0) &&
-         op2(s, OP_GLOBAL_GET, 0) && op2(s, OP_LOCAL_GET, 0) && put_byte(s, OP_I64_EXTEND_I32_U) &&
-         put_byte(s, OP_I64_ADD) && op2(s, OP_LOCAL_TEE, 1) && op2(s, OP_MEMORY_SIZE, 0) &&
-         put_byte(s, OP_I64_EXTEND_I32_U) && i64_const(s, 16) && put_byte(s, OP_I64_SHL) && put_byte(s, OP_I64_GT_U) &&
-         put_byte(s, OP_IF) && put_byte(s, TYPE_EMPTY) && op2(s, OP_LOCAL_GET, 1) && i64_const(s, 65535) &&
-         put_byte(s, OP_I64_ADD) && i64_const(s, 16) && put_byte(s, OP_I64_SHR_U) && op2(s, OP_MEMORY_SIZE, 0) &&
-         put_byte(s, OP_I64_EXTEND_I32_U) && put_byte(s, OP_I64_SUB) && put_byte(s, OP_I32_WRAP_I64) &&
-         op2(s, OP_MEMORY_GROW, 0) && i32_const(s, ~(uint64_t)0) && put_byte(s, OP_I32_EQ) && put_byte(s, OP_IF) &&
-         put_byte(s, TYPE_EMPTY) && put_byte(s, OP_UNREACHABLE) && put_byte(s, OP_END) && put_byte(s, OP_END) &&
-         op2(s, OP_LOCAL_GET, 1) && op2(s, OP_GLOBAL_SET, 0) && put_byte(s, OP_END);
+  return put_uleb(s, 0) && op2(s, OP_GLOBAL_GET, 0) && op2(s, OP_GLOBAL_GET, 0) && op2(s, OP_LOCAL_GET, 0) &&
+         put_byte(s, OP_I64_EXTEND_I32_U) && put_byte(s, OP_I64_ADD) && op2(s, OP_GLOBAL_SET, 0) && put_byte(s, OP_END);
 }
 
-/* Traps when the Flag parameter K is larger than 1. */
-static int flag_guard(Sink *s, const IrFunc *fn, size_t k) {
-  return fn->params[k] == IR_SCALAR_NAT ||
-         (op2(s, OP_LOCAL_GET, k) && i64_const(s, 1) && put_byte(s, OP_I64_GT_U) && put_byte(s, OP_IF) &&
-          put_byte(s, TYPE_EMPTY) && put_byte(s, OP_UNREACHABLE) && put_byte(s, OP_END));
+/* S3 U6a part c (Q-S3-14): the Wasm parameters of one entry parameter: 1 for
+   a Nat or Flag, 4 limbs (limb 0 first) for a U256 or Addr. */
+static uint32_t scalar_width(IrScalar kind) {
+  switch (kind) {
+    case IR_SCALAR_NAT:
+    case IR_SCALAR_FLAG:
+      return 1;
+    case IR_SCALAR_U256:
+    case IR_SCALAR_ADDR:
+      return 4;
+  }
+  return 1;
 }
 
+static uint32_t wasm_width(const IrFunc *fn) {
+  uint32_t w = 0;
+  size_t k;
+  for (k = 0; k < fn->param_count; k++) w += scalar_width(fn->params[k]);
+  return w;
+}
+
+/* T-5 (Q-S3-13): when the Wasm local W is above MAX, the call returns the
+   typed refusal (1, K + 1). */
+static int guard_above(Sink *s, uint32_t w, uint64_t max, size_t k) {
+  return op2(s, OP_LOCAL_GET, w) && i64_const(s, max) && put_byte(s, OP_I64_GT_U) && put_byte(s, OP_IF) &&
+         put_byte(s, TYPE_EMPTY) && i64_const(s, WASM_REFUSED) && i64_const(s, (uint64_t)k + 1u) &&
+         put_byte(s, OP_RETURN) && put_byte(s, OP_END);
+}
+
+/* The decode of parameter K at the Wasm local W: a Flag is at most 1; an Addr
+   has limb 3 = 0 and limb 2 at most 2^32 - 1 (160 bits). */
+static int param_guard(Sink *s, IrScalar kind, uint32_t w, size_t k) {
+  switch (kind) {
+    case IR_SCALAR_NAT:
+    case IR_SCALAR_U256:
+      return 1;
+    case IR_SCALAR_FLAG:
+      return guard_above(s, w, 1, k);
+    case IR_SCALAR_ADDR:
+      return guard_above(s, w + 3u, 0, k) && guard_above(s, w + 2u, 0xffffffffu, k);
+  }
+  return 0;
+}
+
+/* S3 U6a part c (D6): copies a parameter from the Wasm local W to the Wasm
+   local DST: a Nat or Flag as is, a word as the pointer to a new block of its
+   four limbs (the steps of emit_alloc). */
+static int param_copy(Sink *s, IrScalar kind, uint32_t w, uint32_t dst) {
+  uint32_t n = scalar_width(kind);
+  uint32_t j;
+  int ok = (n == 1u ? op2(s, OP_LOCAL_GET, w) : (i32_const(s, 32) && op2(s, OP_CALL, 0))) && op2(s, OP_LOCAL_SET, dst);
+  for (j = 0; n == 4u && j < 4u && ok; j++)
+    ok = op2(s, OP_LOCAL_GET, dst) && put_byte(s, OP_I32_WRAP_I64) && op2(s, OP_LOCAL_GET, w + j) &&
+         memarg(s, OP_I64_STORE, j);
+  return ok;
+}
+
+/* lower_entry ends each body with RETURN at the top level, and the stack is
+   polymorphic after `return`, so the function end needs no filler. */
 static int part_entry(Sink *s, const void *arg) {
   const IrFunc *fn = arg;
   uint32_t t = fn->local_count;
+  uint32_t width = wasm_width(fn);
+  uint32_t base = width == fn->param_count ? 0u : width;
+  uint64_t locals = (uint64_t)(base == 0u ? fn->local_count - fn->param_count : fn->local_count) + 3u;
+  uint32_t w = 0;
   size_t k;
-  int ok = put_uleb(s, 1) && put_uleb(s, (uint64_t)(fn->local_count - fn->param_count) + 3u) &&
-           put_byte(s, TYPE_I64) && i64_const(s, 0) && op2(s, OP_GLOBAL_SET, 0);
-  for (k = 0; k < fn->param_count && ok; k++) ok = flag_guard(s, fn, k);
-  return ok && emit_block(s, &fn->body, t, 0) && put_byte(s, OP_UNREACHABLE) && put_byte(s, OP_END);
+  int ok;
+  s->base = 0;
+  ok = put_uleb(s, 1) && put_uleb(s, locals) && put_byte(s, TYPE_I64) && i64_const(s, 0) && op2(s, OP_GLOBAL_SET, 0);
+  for (k = 0; k < fn->param_count && ok; k++) {
+    ok = param_guard(s, fn->params[k], w, k);
+    w += scalar_width(fn->params[k]);
+  }
+  /* S3 U6a part c (D6): with a word parameter, IR local I is the Wasm local
+     BASE + I, and the prologue copies each parameter to its IR local. */
+  for (k = 0, w = 0; base != 0u && k < fn->param_count && ok; k++) {
+    ok = param_copy(s, fn->params[k], w, base + (uint32_t)k);
+    w += scalar_width(fn->params[k]);
+  }
+  s->base = base;
+  ok = ok && emit_block(s, &fn->body, t, 0) && put_byte(s, OP_END);
+  s->base = 0;
+  return ok;
 }
 
 static int part_types(Sink *s, const void *arg) {
@@ -322,9 +423,9 @@ static int part_types(Sink *s, const void *arg) {
   int ok = put_uleb(s, 1u + prog->func_count) && put_byte(s, TYPE_FUNC) && put_uleb(s, 1) && put_byte(s, TYPE_I32) &&
            put_uleb(s, 1) && put_byte(s, TYPE_I64);
   for (i = 0; i < prog->func_count && ok; i++) {
-    ok = put_byte(s, TYPE_FUNC) && put_uleb(s, prog->funcs[i].param_count);
-    for (k = 0; k < prog->funcs[i].param_count && ok; k++) ok = put_byte(s, TYPE_I64);
-    ok = ok && put_uleb(s, 1) && put_byte(s, TYPE_I64);
+    ok = put_byte(s, TYPE_FUNC) && put_uleb(s, wasm_width(&prog->funcs[i]));
+    for (k = 0; k < wasm_width(&prog->funcs[i]) && ok; k++) ok = put_byte(s, TYPE_I64);
+    ok = ok && put_uleb(s, 2) && put_byte(s, TYPE_I64) && put_byte(s, TYPE_I64);
   }
   return ok;
 }
@@ -337,9 +438,17 @@ static int part_functions(Sink *s, const void *arg) {
   return ok;
 }
 
+/* The memory: minimum = maximum = the pages that hold the largest heap bound
+   of the entries (the allocation bound pass, src/bound.c). It does not grow. */
 static int part_memory(Sink *s, const void *arg) {
-  (void)arg;
-  return put_uleb(s, 1) && put_byte(s, 1) && put_uleb(s, 1) && put_uleb(s, WASM_MAX_PAGES);
+  const IrProgram *prog = arg;
+  uint64_t bytes = 0;
+  uint64_t pages;
+  size_t k;
+  for (k = 0; k < prog->func_count; k++)
+    bytes = prog->funcs[k].heap_bytes > bytes ? prog->funcs[k].heap_bytes : bytes;
+  pages = (bytes + 65535u) >> 16;
+  return put_uleb(s, 1) && put_byte(s, 1) && put_uleb(s, pages) && put_uleb(s, pages);
 }
 
 static int part_global(Sink *s, const void *arg) {
@@ -349,12 +458,17 @@ static int part_global(Sink *s, const void *arg) {
 
 static int part_exports(Sink *s, const void *arg) {
   const IrProgram *prog = arg;
+  const char *memory_name = "memory";
   size_t i;
-  int ok = put_uleb(s, prog->func_count);
+  int ok = put_uleb(s, prog->func_count + 1u);
   for (i = 0; i < prog->func_count && ok; i++) {
-    ok = put_name(s, prog->funcs[i].name) && put_byte(s, 0) && put_uleb(s, 1u + i);
+    const char *name = prog->funcs[i].name;
+    /* '$' cannot occur in a source identifier. */
+    if (strcmp(name, "memory") == 0) memory_name = "$memory";
+    ok = put_name(s, name) && put_byte(s, 0) && put_uleb(s, 1u + i);
   }
-  return ok;
+  /* S3 U6a part c (D7): the memory, where a word result is (Q-S3-14). */
+  return ok && put_name(s, memory_name) && put_byte(s, 2) && put_uleb(s, 0);
 }
 
 static int part_code(Sink *s, const void *arg) {
@@ -374,13 +488,13 @@ int target_abi_line(const IrFunc *fn, FILE *out, FILE *err) {
 /* Both parts are the module bytes. */
 int target_write(const IrProgram *prog, TargetPart part, FILE *out, FILE *err) {
   static const unsigned char header[8] = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
-  Sink s = {out, 0, err};
+  Sink s = {out, 0, err, 0};
   size_t i;
   int ok = 1;
   (void)part;
   for (i = 0; i < sizeof header && ok; i++) ok = put_byte(&s, header[i]);
   ok = ok && section(&s, SECTION_TYPE, part_types, prog) && section(&s, SECTION_FUNCTION, part_functions, prog) &&
-       section(&s, SECTION_MEMORY, part_memory, NULL) && section(&s, SECTION_GLOBAL, part_global, NULL) &&
+       section(&s, SECTION_MEMORY, part_memory, prog) && section(&s, SECTION_GLOBAL, part_global, NULL) &&
        section(&s, SECTION_EXPORT, part_exports, prog) && section(&s, SECTION_CODE, part_code, prog);
   if (!ok && ferror(out)) fputs("langc: IO: -: cannot write the wasm module\n", err);
   return ok;

@@ -67,6 +67,7 @@ int u256_sub(U256 *out, const U256 *a, const U256 *b) {
   return 1;
 }
 
+/* Returns 1 with A * B at OUT, or 0 when the product is larger than 2^256 - 1. */
 int u256_mul(U256 *out, const U256 *a, const U256 *b) {
   uint32_t r[16] = {0};
   int over = 0;

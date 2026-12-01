@@ -93,6 +93,47 @@ USER answers to the S2 questions of section 9 (AskUserQuestion,
 - S2 build tier. "Hand build, as S1 (Recommended)". This ruling covers S2
   only.
 
+USER answers to the S3 questions of section 10 (AskUserQuestion,
+2026-11-29, verbatim option labels):
+
+- Q-S3-1. "(a) Lazy flagIf (Recommended)". (a): eval evaluates the flag,
+  then only the selected branch; partial application and `flagIf` as a
+  value stay. The trap value kinds then go.
+- Q-S3-2. "(a) Heap block (Recommended)". (a): each live `U256` or `Addr`
+  value is a four-slot heap block in fixed linear memory; the value is
+  its pointer.
+- Q-S3-3. "(a) Hand build (Recommended)". This ruling covers S3 only.
+- Q-S3-4. "(b) S3 unit". (b): the two `elim` diagnostics (S2 carry (b)
+  and (c)) and their regression rows get an S3 unit.
+- Q-S3-5. "(a) Add in S3 (Recommended)". (a): `u256Mul` gets its eval
+  built-in and its Wasm lowering in S3, with the checker obligation and a
+  `SPEC.md` row.
+- Q-S3-6. "(b) S3 unit". (b): the S1 items (10) (dead branches in the zk
+  glue) and (11) (no independent oracle for bLSAG) get an S3 unit.
+- Q-S3-7. "(a) First S3 unit (Recommended)". (a): the fixes of findings A
+  and B go in the first S3 unit, with one regression row each.
+- Q-S3-8. "(a) Allocation bound pass (Recommended)". (a): a pass on the
+  lowered IR gives each entry a constant number of heap words; an entry
+  with no constant bound refuses with `REFUSE_LOWER` and a fix hint; the
+  memory minimum = maximum = the largest entry bound; S4 reuses the pass.
+- Q-S3-16. "Guest oracle in zk.lang (Recommended)". (a), USER
+  2026-12-01: the independent bLSAG oracle is bylaw-lang code in
+  test/restrict/zk.lang (the chain from the scheme text with `hash`,
+  `ecAdd`, `ecMul`, `g1X`, `g1Y` and `zkHpAt` only); no new host
+  harness.
+- Q-S3-9 (2026-11-29, S3 s5, one more AskUserQuestion). "Stuck value
+  (Recommended)". A closed `natAdd`, `natMul`, `U256` operation or
+  narrowing that overflows stays a stuck operation (`VAL_STUCK` with its
+  arguments), as an open term does. The type check continues,
+  `check_traps` then refuses with `REFUSE_TRAP` and the fix hint, and
+  each fixture row stays the same. No trap kind comes back.
+- Q-S3-10 (2026-11-29, S3 s6, AskUserQuestion). "Edit fixture line 4
+  (Recommended)". In `test/r1/types.lang`, each side of the equality
+  of `erased` gets the form `(fun (n : Nat) => 0) (...)`. `refl` then
+  checks, and the 6 obligation rows of the file stay the same. `refl`
+  does not prove that two different operations that overflow are
+  equal: such a program gets `TYPE_REFL`.
+
 ## 2. The reading of R1 on the tcc-wasm kit
 
 The kit traps today. Each row is a current trap site and its planned
@@ -191,7 +232,7 @@ records `Broken`, as restrict-lang does (SPEC.md section 6).
 | S3 | Wasm lowering with no trap: no `IR_STMT_TRAP`, fixed memory, typed blocks, wide integers | the opcode scan passes; the differential grid has 0 mismatches |
 | S4 | The cost bound, `budget_left`, `Underfunded`, the bound in the ABI | the measured cost is at most the bound on each grid case |
 | S5 | Governance: the chain check, the C verifier, `amend` | the RFC 9591 vectors pass; each bad chain refuses |
-| S6 | The credentials on Wasm and the full ERC-3643 surface | the restrict-lang credential tests pass on Wasm |
+| S6 | The credentials on Wasm and the full ERC-3643 surface; the Wasm lowering of `hash`, the G1 operations, `ecAdd`, `ecMul` and the four zk operations (Q-S3-15 (a), USER 2026-12-01) | the restrict-lang credential tests pass on Wasm |
 | S7 | The ES module + JSON target | ES module and Wasm give the same results on the grid |
 | S8 | `fmt`, `check --json`, `mcp`, `SKILL.md`, `AGENTS.md`, the README table, `docs/TOKENS.md` | `fmt` fixed point; MCP calls answer; the token table is reproducible |
 | S9 | Discovery and funding files, the OpenAPI description, the x402 endpoint, the registry entry | the 402 response carries the price; the files validate |
@@ -531,6 +572,742 @@ scrutinee gets the type text of its last case, not the count text; (d)
 `u256Mul` has no eval built-in, so `SPEC.md` has no row for it until
 S3; (e) the S1 carry items (10) and (11) have no unit yet. S3 is next.
 
+### S3 units (hand build, USER ruling 2026-11-29)
+
+The rulings are Q-S3-1 to Q-S3-10 (section 1). Each unit keeps each gate
+EXIT 0. The differential grid keeps 0 mismatches and at least the 1013
+cases of the S2 baseline (`s2/S2-gate-oo.log:16`). The opcode scan
+starts in report mode: U1 compares the counts of each module with
+`test/scan/expect.txt`, each later unit lowers its counts, and U5 sets
+each count to 0. From U5 on, the scan row refuses each trap opcode.
+Loads and stores stay: under Q-S3-8 (a) each access is in range.
+
+| Unit | Content | C lines (est.) | Rows |
+|---|---|---|---|
+| U0 DONE | Findings A and B (Q-S3-7): `stepT` tests `addrEq f t` first and returns the unchanged state; `stepM` tests `u256Eq x 0u` first. Both in `test/restrict/mirror.lang` and `test/restrict/rules.lang` | 0 | one regression row each in `test/restrict/expect.txt`: a self-transfer whose `bal + x` overflows gives `ok` with the unchanged state; a zero mint at `now = 2^64 - 1` gives `ok` |
+| U1 DONE | The opcode scan: `langc scan FILE` (`src/scan.c`) decodes the code section with the immediates and lists each trap opcode of section 2 with its function and offset. T-8: the `natMul` overflow test puts 1 in place of a 0 divisor with `select` (`src/wasm.c:184`), and the scan admits `i64.div_u` only in that shape. The gate row runs the scan on each module of the grid loop | 250 | the scan row; `test/scan/expect.txt` with the current count of each module |
+| U2 DONE | Lazy `flagIf` in eval (Q-S3-1, S2 carry (a)): evaluate the flag, then the selected branch only. `VAL_TRAP`, `SCRUT_TRAP` and `CORE_TRAP` go, with the `trap` text of the value printer and the `VAL_TRAP` arm of `print_result` | 120 | the eval rows stay the same; a new eval row where the dropped branch holds an overflow |
+| U3a DONE | T-1, T-2 and T-3: the trap flag goes from each lowered value, from the IR and from the heap layout; `natAdd` and `natMul` lower to plain `i64.add` and `i64.mul` (the checker proved the fit); `IR_STMT_TRAP` and its trap block go (`ir.h`, `lower.c`, `wasm.c:269`) | 250 | the grid; the scan counts of the trap statement go to 0 |
+| U3b DONE | T-7: typed blocks give each body a value on each path; the filler `unreachable` goes (`wasm.c:237`, `wasm.c:315`) | 150 | the grid; the filler counts go to 0 |
+| U4 DONE | T-4 (Q-S3-8): the allocation bound pass on the lowered IR; an entry with no constant bound refuses with `REFUSE_LOWER` and a fix hint; the fixtures that the refusal hits get `natLe` bounds; memory minimum = maximum = the largest bound; no `memory.grow` and no growth `unreachable` | 350 | the `REFUSE_LOWER` rows; `wasm-objdump -x` shows minimum = maximum; the grid |
+| U5 DONE | T-5 and T-6: total argument decode; a `Flag` larger than 1 and a tag out of range give a typed `refused` result (the unit design fixes the ABI form of `refused`); `gate.sh:268-270` expects the `refused` text in place of `trap`; each scan count is 0 | 150 | the decode rows; the scan row refuses |
+| U6a DONE | Words on Wasm (Q-S3-2): each `U256` or `Addr` value is a four-slot heap block; the literals, add, sub, eq, le, `addrEq`, `addrToU256`, `toU256`, `toNat`, `u256AddOk`; the word arguments and results at the host boundary. `REFUSE_WORD` goes (`lower.c:579-581`, `:718-739`, `:1330-1351`, `:1360-1367`) | 500 | the word rows of a new fixture `test/ir/words.lang`; the grid |
+| U6b DONE | `u256Mul` (Q-S3-5, S2 carry (d)): the eval built-in, the Wasm lowering, `u256MulOk` on Wasm and the `SPEC.md` row. Grid parameters for words: `test/grid.awk` gives `U256` the values 0, 1, 2^64 - 1, 2^64, 2^128 and 2^256 - 1, and `Addr` the values 0x0, 0x01 and 0xff..ff (40 digits); `test/run-wasm.mjs` writes and reads words with BigInt | 250 | the grid target is 1211 cases, 0 mismatches (1013 + 198 from `test/ir/words.lang`: five two-argument `U256` entries at 6 x 6, one one-argument entry at 6, `addrEq` at 3 x 3, `addrToU256` at 3). If the design changes the fixture, it records the new target before the build |
+| U7 DONE | The two `elim` diagnostics (Q-S3-4, S2 carry (b) and (c)): the reverse case (a motive on `Unit`, a `Sum` scrutinee, 2 cases) and an `elim` call that omits the scrutinee get the count text | 100 | two check refusal rows in `test/check/expect.txt` |
+| U8 DONE | The S1 items (10) and (11) (Q-S3-6): the dead branches of the zk glue go; an independent oracle for bLSAG gives the test vectors that the zk rows compare | 80 | the zk and credential rows stay the same; the oracle rows |
+| U9 DONE | The documents of the flag layout (Q-S3-11 (a), one pass after U8): `docs/host/README.md` (the `Nat` text at `:105`, the proof text at `:112`, the section "Lazy traps", the heap layout at `:151`), `docs/host/CAPABILITY.md:33`, `SPEC.md` (`:78` and `:169`), `probe/CAPABILITY.md:145`, `domain/README.md:36` and `formers/tcc-wasm.md:10` get the text of the S3 lowering; the comments with "trap tail" in `test/check/trap-up.lang`, `test/check/trap-bind.lang` and `test/r1/spine-trap.lang` get a check | 0 | the gate; `rg` for the flag layout text gives no line in these documents |
+
+Each T-row of section 2 from T-1 to T-8 has exactly one unit: T-1, T-2
+and T-3 in U3a, T-4 in U4, T-5 and T-6 in U5, T-7 in U3b, T-8 in U1.
+
+U0 DONE (2026-11-29, S3 session 3). In both restrict files, `stepT`
+tests `addrEq f t` first and `stepM` tests `u256Eq x 0u` first. Each
+true branch gives `ok s`. The `u256AddOk` and `natAddOk` guards stay on
+the other path only. The checker reports no open obligation for the two
+files. The rows are `selfMax` (alice holds 2^256 - 1 and sends 1u to
+alice) and `zeroLate` (a zero mint at now = 2^64 - 1) for `mirror` and
+for `rules`, 4 rows in all; `rules` gets its own `sMax`. Each row gives
+`ok` with the unchanged state. Before the fix, each row gave `refused 2`
+(`s3/u0/U0-prefix-eval.txt`). Gate EXIT 0: restrict evals 74 (70 + 4),
+differential 1013 cases with 0 mismatches (`s3/u0/U0-gate.log`). The
+gate ran at 27 GiB free, below the floor, on a USER yes. No deviation.
+
+U1 design (2026-11-29, S3 session 4). `langc scan MODULE.wasm` reads a
+built module. The front end does not run. `src/target.h` declares
+`target_scan`, and `src/scan.c` (in the Makefile `TARGET` list) defines
+it. Exit 0: no trap opcode. Exit 1: one or more trap opcodes. Exit 2:
+usage, IO or a decode error. The decoder walks the header and the
+sections (id 0 to 11, each size in bounds). It counts the function
+imports (section 2) for the function index. It decodes each body of
+the code section: the local declarations, then each Wasm 1.0
+instruction with its immediates (LEB128 u32, s32 and s64 with the
+length and unused-bit limits, the block type 0x40 or one value type,
+memarg, br_table, call_indirect with its 0x00 byte, the 0x00 byte of
+`memory.size` and `memory.grow`, 4 or 8 bytes for an f32 or f64
+constant). An opcode that is not in Wasm 1.0 (also 0xC0 to 0xC4 and the
+0xFC prefix) is a decode error with its offset. The decoder never skips
+an opcode. Each body must end with `end` at depth 0, exactly at its
+size. The trap opcodes are `unreachable`, `call_indirect`,
+`memory.grow`, the 8 integer `div` and `rem` opcodes and the 8
+float-to-integer `trunc` opcodes. Loads and stores are not in the list
+(the S3 units header above, Q-S3-8 (a)). The T-8 window: the 5
+instructions before `i64.div_u` are `i64.const 1`, `local.get X`,
+`local.get X`, `i64.eqz` and `select`, with the same X. Then the
+divisor is X when X is not 0, else 1. The dividend (`local.get t + 1`
+and `i64.const -1`, `wasm.c:184`) does not change the trap of
+`i64.div_u`, so the window does not include it. The 5 are plain
+instructions, so no branch target is in the window. The output: one
+line for each site, `FUNC OFFSET OPNAME` (FUNC is the function index
+with the imports, OFFSET is the file offset in hex), with `admitted` at
+the end of a T-8 site. Then `count OPNAME N` for each opcode with
+N > 0, `count i64.div_u-T8 N` for the admitted sites and
+`count total N` (the trap sites, not the admitted sites).
+`test/scan/expect.txt` has one line `FILE OPNAME N` for each count line
+of each module (FILE is the module name without `.wasm`). The first run
+gives the baseline, not a target. The gate row runs the scan in the
+grid loop after the validate step. Exit 2 is a failure. Exit 0 and
+exit 1 are reports in U1 to U4. After the loop, the gate compares the
+count lines with `test/scan/expect.txt` and prints
+`scan: N modules compared, T trap sites`.
+
+U1 DONE (2026-11-29, S3 session 4). `src/scan.c`, `target_scan` in
+`src/target.h`, the `scan` command in `src/main.c`, `src/scan.c` in the
+Makefile `TARGET` list, the gate row and `test/scan/expect.txt` (42
+lines). The baseline over the 13 modules: 121 trap sites,
+`unreachable` 108 and `memory.grow` 13 (one in each allocator). The
+scan admits 13 `i64.div_u` sites in the T-8 shape (`entries` 9, `spine`
+2, `lazy` 2). No other trap opcode is in a module. For each module, the
+site offsets are the same as the `wasm-objdump -d` offsets
+(`s3/u1/U1-objdump-cross.txt`). Hand-made modules
+(`s3/u1/U1-bad-modules.txt`): a bare `i64.div_u`, a window with two
+different locals, a window with `i64.const 2` and an `i64.rem_u` are
+reported, the T-8 window is admitted, exit 1. Opcode 0xC2, the 0xFC
+prefix, a cut module, a missing file and two arguments each give
+exit 2. Gate EXIT 0 (`s3/u1/U1-gate.log`): restrict evals 74, wasm 13
+modules valid, differential 1013 cases with 0 mismatches, scan 13
+modules compared with 121 trap sites. No deviation from the design.
+
+U2 design (S3 s5, 2026-11-29). `eval_op` sends a full `flagIf` (three
+arguments) to the new `eval_flag_if`: it evaluates the flag, then only
+the branch that the flag selects. An open flag evaluates both branches
+into the stuck operation, so quote and conv get the same terms as
+before. `VAL_TRAP`, `SCRUT_TRAP` and `CORE_TRAP` go with each switch
+arm, the `trap` text of the value printer, `val_trap`, `trap_arg`,
+`point_trap` and the trap out-parameter of `closed_list`. The
+`VAL_TRAP` arm of `print_result` (`src/front/check.c`), the two
+`CORE_TRAP` arms of the obligation walk and the `VAL_TRAP` arm of
+`lower_value` (`src/front/lower.c`) go because the kinds go. `overflow`
+gives a stuck operation (Q-S3-9, S3 s6): `val_op` with `VAL_STUCK`, the
+operation and its arguments, the form that an open term has. The first
+form gave `internal` (NULL), as a curve invariant failure does (S2 U3
+deviation (2)), and the gate was RED on `test/r1/types.lang`: the event
+`Counted` holds the closed term `natAdd 18446744073709551615 1` in a
+type, and the checker evaluates a type before `check_traps` runs. The
+result was `INTERNAL`, and the 6 obligation lines of the file were
+lost. With the stuck operation the type check continues, and
+`check_traps` refuses the obligation with `REFUSE_TRAP`. The rows of
+`test/r1/expect.txt` stay the same. Line 4 of the same fixture changes
+(Q-S3-10): `erased` had `refl` between `natAdd 18446744073709551615 1`
+and `natMul 18446744073709551615 2`. In S2 each side was the trap
+value, so `refl` passed. As stuck operations the two sides are
+different terms (`TYPE_REFL`). Each side now has the form
+`(fun (n : Nat) => 0) (...)`, as lines 2 and 3 have: the two sides
+normalize to 0, and the two operations stay in the original core
+term, where the obligation walk finds them. New eval rows, with
+no new definition, so the Wasm modules and the scan baseline do not
+change: `entries dbl 9223372036854775807 => 18446744073709551614` (the
+selected branch) and `entries dbl 9223372036854775808 => 0` (the
+dropped branch holds the overflow of `natAdd`). Output before the
+change: `bylaw-lang-work/s3/u2/U2-before-eval.txt`.
+
+U2 DONE (2026-11-29, S3 session 6). `eval_flag_if` evaluates the flag,
+then only the selected branch. `VAL_TRAP`, `SCRUT_TRAP` and `CORE_TRAP`
+are gone, with 3 arms in `src/front/check.c` (the `VAL_TRAP` arm of
+`print_result` and the two `CORE_TRAP` arms of the obligation walk) and
+1 arm in `src/front/lower.c` (`lower_value`). `overflow` gives a stuck
+operation (Q-S3-9) at its 4 call sites: `natAdd`, `natMul`, the `U256`
+operation table and `toNat`. Line 4 of `test/r1/types.lang` has the
+Q-S3-10 form; `test/r1/expect.txt` did not change. The two new eval
+rows: `entries dbl 9223372036854775807 => 18446744073709551614` and
+`entries dbl 9223372036854775808 => 0`. Gate: 0 failures; examples 10,
+parse refusals 9, check refusals 59, evals 41, obligations 9 files,
+restrict 10, restrict evals 74, ir 10 lowered, wasm 13 modules valid,
+differential 1013 cases with 0 mismatches, scan 13 modules compared
+with 121 trap sites (the scan baseline did not change). Deviations from
+the design: the two rulings Q-S3-9 and Q-S3-10.
+
+U3a design (S3 s7, 2026-11-29). Design only: this session changed no
+code. A lowered value is one word. `Operand` keeps `w` only, and `Slot`
+is one local. A heap block is word 0 = the tag, then the word of field
+K at 1 + K (before: the word at 1 + 2K and its flag at 2 + 2K). A chain
+cell is `[1, word, rest]` (before: `[1, word, flag, rest, 0]`), so
+`chain_end` reads the next cell at word 2. `ex_or`, `trap_value`,
+`guard` and `unfold_stop` go. Each `guard` call (13 sites) becomes the
+`splice` of its inner block. A constant flag 0 gives that form today,
+so each `Buf` keeps its parent and the memo scopes stay the same. The
+`end` local of a walk goes: the WHILE condition starts at 1, and only a
+node without a recursive field sets it to 0. `tail_init` gives nil. An
+arm of `fam_switch` that is not reached is empty. `nat_bin` loses its
+carry parameter: `natAdd` and `natMul` are plain `IR_OP_ADD` and
+`IR_OP_MUL` (T-1; rule R1 proved the fit). `IR_OP_ADD_CARRY` and
+`IR_OP_MUL_CARRY` stay for `nat_fit` only (`natAddOk`, `natMulOk`).
+`IR_OP_OR` goes from `src/ir.h`, from `op_word` and from `emit_op`,
+with `OP_I64_OR`: only flags used it (T-2). `IR_STMT_TRAP` goes from
+`src/ir.h`, from `stmt_print`, from `emit_stmt` (`src/wasm.c:269`) and
+from `lower_entry`, which ends in `RETURN` of the result word (T-3).
+`proof_op` and `transport` still lower each proof argument, so the set
+of lowered values and each refusal stay the same; the result of
+`proof_op` is the constant 0. The open point of `src/wasm.c:184`: it is
+the `IR_OP_MUL_CARRY` case of `emit_op`. Today `nat_bin` (`natMul`) and
+`nat_fit` (`natMulOk`) use it. After U3a only `natMulOk` uses it, and
+T-8 stays for that test. Expected scan change: `unreachable` goes down
+by 1 for each entry whose result flag is not a constant today (the
+`IR_STMT_TRAP` of `lower_entry`; a constant flag 0 gives no trap
+statement). `i64.div_u-T8` goes down by the number of `natMul` sites
+(`entries`, `spine`, `lazy`). `memory.grow` stays 1 for each module.
+The `unreachable` of each `emit_switch` (`src/wasm.c:237`), of the
+function end (`:315`), of the allocator and of the `Flag` argument
+test stay (U3b, U4, U5). No count goes up. The site list for the apply
+script: `bylaw-lang-work/s3/u3a/U3a-sites.md`. Not settled: the
+documents that describe the flag layout (`docs/host/README.md:105` and
+`:120`, `SPEC.md`, `docs/host/CAPABILITY.md`, `probe/CAPABILITY.md`,
+`domain/README.md`, `formers/tcc-wasm.md`) and `test/grid.awk`.
+
+U3a DONE (2026-11-30, S3 session 8). The apply script
+`bylaw-lang-work/s3/u3a/u3a_apply.py` changed `src/front/lower.c` (172
+lines out, 96 lines in), `src/ir.h` (10 out, 6 in) and `src/wasm.c` (5
+out). Gate: EXIT 0, 0 failures; examples 10, parse refusals 9, check
+refusals 59, evals 41, obligations 9 files, restrict 10, restrict evals
+74, ir 10 lowered, wasm 13 modules valid, differential 1013 cases with
+0 mismatches, scan 13 modules with 95 trap sites (before: 121). The
+scan delta is in `bylaw-lang-work/s3/u3a/U3a-scan-delta.txt`.
+`unreachable` goes down by 26: `algebra` 3 to 2, `entries` 22 to 14,
+`formers` 8 to 7, `functions` 7 to 6, `spine` 42 to 32, `lazy` 3 to 2,
+`proof-trap` 9 to 5. `i64.div_u-T8` goes down by 6: `entries` 9 to 5,
+`spine` 2 to 1, `lazy` 2 to 1; each count that stays is a `natMulOk`
+test. `memory.grow` stays 1 for each module. No count goes up, and
+`test/scan/expect.txt` has the new counts. Rulings of the apply: (1)
+`two_arms` loses its `res` parameter, because `check-clang` refuses a
+parameter with no use; (2) `atoms` becomes `atom_to`, with one word;
+(3) `unfold_step` loses the `stop`, `stop_some`, `push` and `tag`
+blocks, and `unfold_push` writes into the `some` block; (4) in
+`list_bind`, the `guard` on the inner walk goes with its empty block.
+Q-S3-11, RULED (a) by the USER on 2026-11-30: the documents that
+describe the flag layout change in one step at the S3 close (row U9),
+not in U3a. The comment of `test/grid.awk:4` stays: `ADD_CARRY` and
+`MUL_CARRY` are still the fit tests of `natAddOk` and `natMulOk`.
+
+U3b DONE (2026-11-30, S3 session 9). The apply script
+`bylaw-lang-work/s3/u3b/u3b_apply.py` changed `src/wasm.c` (382 to 386
+lines) and one comment of `src/ir.h` (:64). The IR form did not change.
+T-7 has two sites. (1) The function end: `lower_entry` ends each body
+with `RETURN` at the top level, and the stack is polymorphic after
+`return`, so `part_entry` emits `end` with no filler. (2) The switch:
+the trap block is gone. `br_table` has the labels 0 to n - 2 and the
+default label n - 1, and the 64-bit clamp gives n - 1 for each value of
+n - 1 or more. Thus a value above `arm_count - 1` runs the last arm,
+and no value traps. A switch with no arm emits no code. No block needs
+a result type: each arm sets its locals, and the last `RETURN` gives
+the value.
+T-6: the PLAN text says that a tag from inside the module is in range
+by construction. The clamp makes the statement total for each other
+value, and the differential row (1013 cases, 0 mismatches) shows no
+change of a result. The decode of an argument from the host (T-5, row
+U5) comes before each switch and stays in U5.
+Scan: 95 to 27 trap sites. `unreachable` is now 1 for each module (the
+allocator trap, T-4, row U4), and 2 for `entries` (the allocator trap
+and one `Flag` argument test, T-5, row U5). `u3b_build.py` reads the 5
+bytes before each `unreachable`: 13 allocator traps, 1 `Flag` test and
+0 fillers. `memory.grow` (1 for each module) and `i64.div_u-T8`
+(`entries` 5, `spine` 1, `lazy` 1) did not change, and no count went
+up. `test/scan/expect.txt` has the new counts; the table is
+`bylaw-lang-work/s3/u3b/U3b-scan-delta.txt`.
+Gate (`bylaw-lang-work/s3/u3b/u3b-gate.sh`): EXIT 0, 0 failures;
+examples 10, parse refusals 9, check refusals 59, evals 41, obligations
+9 files, restrict 10, restrict evals 74, ir 10 lowered, wasm 13 modules
+valid, differential 1013 cases with 0 mismatches, scan 13 modules with
+27 trap sites.
+For row U9: `docs/host/README.md:152` ("A tag out of range traps") is
+not correct after U3b. It changes with the other host documents at the
+S3 close (Q-S3-11 (a)). No new ruling was necessary in U3b.
+
+U4 part a DONE (2026-11-30, S3 session 10; the design, no code change).
+The IR census of the 13 gate modules (`bylaw-lang-work/s3/u4/ir/`)
+shows that only `spine` (77 ALLOC) and `lazy` (2 ALLOC) allocate. Each
+list walk (fold, map, filter, bind; `lower.c:849`, one site) is a WHILE
+with the fuel 2^63 that allocates one cons block (24 bytes) for each
+run. A `natLe` bound on the argument does not bound a walk, so a pure
+interval pass refuses all 10 entries of `test/ir/spine.lang`.
+`REFUSE_LOWER` has 0 sites before U4.
+Q-S3-12, RULED (a) by the USER on 2026-11-30: heap-relative fuel. A
+new IR expression `cells` (the heap bytes in use divided by 24)
+replaces the fuel 2^63. No list is longer, because each entry sets the
+heap to 0, parameters are scalars and the module has no data section;
+the results stay the same. The pass bounds `cells` from the heap bound
+at that statement. An entry with a walk inside a loop (`bindUp`,
+`bindSkip`: the bound grows geometrically) refuses with `REFUSE_LOWER`
+and moves to a refusal fixture; `bind` on a run-time list is a
+HOST-LIMIT until S4. The options not taken: (b) (a) and length
+threading in the lowering, (c) the pure interval pass, (d) Q-S3-8 (b).
+The design (D1 to D13) and the site list are in
+`bylaw-lang-work/s3/u4/U4-sites.md`. The model
+`bylaw-lang-work/s3/u4/u4_model.py` (7 hand controls) gives these heap
+bounds with `natLe n 8`: `lazy` 216 bytes, the 8 spine entries that
+stay 392 to 4224 bytes, each other entry 0. Part b applies the design.
+
+U4 DONE (2026-11-30, S3 session 11; T-4 with the rulings Q-S3-8 (a) and
+Q-S3-12 (a)). The allocation bound pass is in the new files
+`src/bound.c` and `src/bound.h`. `ir_heap_bound` walks the IR of an
+entry one time and gives a constant upper bound of the heap bytes of one
+call. `lower_entry` calls it and puts the result in the new field
+`IrFunc.heap_bytes`. An entry with no bound refuses with `REFUSE_LOWER`
+("the heap of a call has no constant bound" and the reason) in `langc
+ir` and in `langc build`. The reasons are: a list walk is in a loop; a
+loop that allocates has no constant count (the hint is "add a natLe
+bound"); the bound is larger than the heap limit (`IR_HEAP_LIMIT`, 1
+GiB).
+The new IR expression `cells` (`IR_EXPR_CELLS`, the heap bytes in use
+divided by 24) is the fuel of a list walk, and `SPINE_FUEL` is gone. In
+Wasm it is `global.get 0`, a shift right by 3, a multiplication by
+2863311531 and a shift right by 33, with no `i64.div_u`. The allocator
+only adds to the heap pointer: it has no test, no `memory.grow` and no
+`unreachable`. The memory has minimum = maximum = the pages for the
+largest `heap_bytes` of the module. `WASM_MAX_PAGES` and the 4 opcode
+names with no use are gone from `src/wasm.c`.
+Differences from the design of part a. D1: the result type is the enum
+`IrHeapBound` (OK, NONE, OOM), not an `int`, because out of memory is
+not a refusal. D7: the reasons have a rank (walk, count, limit) and the
+pass reports the reason of the highest rank, because a walk in a loop
+also makes the count of its inner loop unknown. D8: the limit is a
+parameter of the pass, and the lowering gives `IR_HEAP_LIMIT`. The pass
+has no depth guard for its recursion (`src/wasm.c` keeps
+`WASM_DEPTH_MAX`): this is a point for the review at the S3 close.
+Fixtures. The 8 entries of `test/ir/spine.lang` and the entry of
+`test/ir/lazy.lang` have the form `flagIf (natLe n 8) (BODY) 0`.
+`bindUp` and `bindSkip` are in the new file `test/ir/bind-walk.lang`:
+they refuse (a list walk is in a loop), and their `langc eval` rows
+stay. The new file `test/ir/unbounded.lang` has a loop that allocates
+with a count from a bare argument. `test/gate.sh` has the 2
+`REFUSE_LOWER` rows and, for each module, the check that `wasm-objdump
+-x` shows the same minimum and maximum.
+Gate (`make check-clang`, then `sh test/gate.sh`): EXIT 0, `gate: 0
+failures`. The count lines: `examples: 10 checked, 0 failed`; `parse
+refusals: 9 checked`; `check refusals: 59 checked`; `evals: 41 checked`;
+`obligations: 9 files checked`; `restrict: 10 checked`; `restrict evals:
+74 checked`; `ir: 10 lowered`; `wasm: 13 modules valid`; `differential:
+1001 cases, 0 mismatches`; `scan: 13 modules compared, 1 trap sites`.
+Before U4 the differential had 1013 cases and the scan had 27 trap
+sites. `test/scan/expect.txt` has 17 rows (before: 42): no `memory.grow`
+row, `unreachable` only in `entries` (1, the `Flag` test of U5), and
+`i64.div_u-T8` as before (entries 5, spine 1, lazy 1).
+The hypotheses of part a. D4 (the `natLe` fact): proven on the IR of the
+fixtures (`l2 := le(l0, 8)`, then the whole old body in the true block
+of `if l2`); the 9 entries get a bound, and `spine` and `lazy` get 1
+page each. D7 (a walk in a loop): proven, `bindUp` and `bindSkip` refuse
+(`bindSkip` also alone, in a scratch file). D9 (a memory of 0 pages):
+valid for `wasm-validate` and for node; the 10 examples and `proof-trap`
+have 0 pages. D13 (K = 8): the results for n from 0 to 8 are the old
+results, and n = 9 gives 0. Page rounding: scratch entries with the
+`natLe` bounds 1365, 1366 and 3000 on the body of `unbounded` get 1, 2
+and 3 pages (the hand bound is 8 + 48 * K bytes) and give the correct
+results at n = K.
+Limits. `langc ir` does not print `heap_bytes` (the `func` line stays as
+it is for `test/grid.awk`), so the byte bounds of the model of part a
+have no direct check; the page counts agree with them. The gate sees
+only the first refusal of `test/ir/bind-walk.lang` (`bindUp`). The
+allocator has no test: the pass is the proof that each block fits. If a
+bound were too small, a store after the end of the memory would trap;
+the opcode scan does not count such a trap. `bind` on a run-time list
+stays a HOST-LIMIT until S4 (Q-S3-12 (a)).
+For row U9 (Q-S3-11 (a)): `docs/host/README.md` :144-146 (the allocator
+text) is stale after U4. No new ruling was necessary in part b.
+
+Q-S3-13, RULED by the USER on 2026-11-30 (two questions, each time the
+recommended answer): the typed refusal at the Wasm boundary has the form
+of two results. Each exported entry has the result type `(result i64
+i64)`. The first result is the status and the second result is the
+value. Status 0 is `ok`: the value is the result of the entry. Status 1
+is `refused`: the value is the code. The code of a bad argument is the
+1-based position of the first bad argument. Status 2 stays free for
+`Underfunded need` (S4). This rules the `Refused code` part of the
+reading "The entry result is a sum" (near the T rows) for the Wasm
+boundary. A host needs the multi-value feature of Wasm 2.0. The probe
+before the ruling had a control (a module with one result): wabt 1.0.39
+validates a two-result module, node v23.10.0 gives an array of two
+BigInt values, and `langc scan` exits 0.
+
+U5 DONE (2026-11-30, S3 session 12; T-5 and the host part of T-6 with
+the ruling Q-S3-13). The apply script
+`bylaw-lang-work/s3/u5/u5_apply.py` made 12 literal edits in 3 files and
+one new fixture. `src/wasm.c`: `part_types` gives each entry type two
+`i64` results. `IR_STMT_RETURN` emits `i64.const 0` (`WASM_OK`), the
+value and `return`. For a `Flag` parameter K (0-based) with a value
+larger than 1, `flag_guard` emits `i64.const 1` (`WASM_REFUSED`),
+`i64.const K + 1` and `return` in place of `unreachable`. The guards run
+in parameter sequence before the body, so the first bad argument gives
+the code. `OP_UNREACHABLE` goes from the opcode enum.
+`test/run-wasm.mjs` reads the two results: status 0 prints the value
+(the text of each old case does not change), status 1 prints `refused
+CODE`, and an unknown status is an error. `trap` stays as the text of a
+`WebAssembly.RuntimeError`, so a trap shows as a mismatch.
+`test/gate.sh`: the scan of each module is in refuse mode (only exit 0
+passes; before U5 exit 1 was a report). The `pick 2 4 9` row is now a
+loop of 13 decode rows with the new count line `decode: 13 rows
+checked`: 3 rows on `entries` and 10 rows on the new fixture
+`test/ir/decode.lang` (`mix (flag, nat, flag)` and `late (nat, flag,
+flag)`). The rows have the codes 1, 2 and 3, the value 2^64 - 1, two bad
+arguments in one call (the first position gives the code) and 4 control
+rows that give a number. The gate does the check, the build,
+`wasm-validate` and the scan of `decode.lang` before the rows.
+`test/scan/expect.txt` (by `u5_expect.py`) has 16 rows: the row `entries
+unreachable 1` goes and `entries total` is 0. The three `i64.div_u-T8`
+rows stay (entries 5, spine 1, lazy 1).
+T-6: no edit was necessary. The clamp of U3b makes each `br_table`
+total, and no tag comes from the host: the scalar kinds of `src/ir.h`
+are `IR_SCALAR_NAT` and `IR_SCALAR_FLAG` only, so each parameter is a
+`Nat` (each `i64` is a value) or a `Flag`. The total decode of a new
+argument type is work for the unit that brings the type to the boundary
+(U6a for `U256` and `Addr`).
+Gate (`bylaw-lang-work/s3/u5/U5-gate.log`): EXIT 0, `gate: 0 failures`,
+and `make check-clang` passes. `differential: 1001 cases, 0 mismatches`
+(no change: `langc eval` refuses a bad `Flag` with `EVAL_ARGS`, so the
+grid has no bad argument). `scan: 13 modules compared, 0 trap sites`
+(before U5: 1). `decode: 13 rows checked` (new). Each other count line
+is as in U4. The diff of the tracked files grew by 46 insertions and 11
+deletions, and the new fixture has 6 lines (row: 150 lines).
+Deviations: (1) `s3/u5/u5_build.py` is a new small script, not a copy of
+`u4_build.py`. It runs `make build`, then the build, `wasm-validate` and
+the scan of the 13 gate modules and of `decode.lang`, and 6 decode rows.
+The `extra` checks of U4 (the memory pages, the node instantiate, the 5
+refusals, the 3 `big` entries) did not run again after U5. (2) The gate
+ran in the same foreground call as the apply. (3) The row cites
+`gate.sh:268-270`; the lines were `:310-312` before U5.
+NOT proven: no host other than node ran a two-result entry. No mutant of
+`flag_guard` ran: the rows `refused 2` and `refused 3` are the only
+check of the code K + 1. The unknown-status error of `test/run-wasm.mjs`
+has no row. The `extra` checks of U4 did not run on the new ABI.
+Open point for S4: a rule code `refused n` of a program can be equal to
+a position code of the decode. The S4 design must keep them apart (for
+example with a different status). Status 2 is free for `Underfunded
+need`.
+For row U9 (Q-S3-11 (a)): `docs/host/README.md` :103 (one `i64` result),
+:149 (an entry traps on a bad `Flag`) and the table of the gate lines at
+:172 (the counts, the scan line, the new `decode:` line) are stale after
+U5. `probe/CAPABILITY.md` names the runner or WebAssembly: examine it at
+the S3 close. Row U6b computes the grid target 1211 from 1013 cases; the
+count is 1001 after U4, so the U6b design must compute the target again.
+
+U6a design (2026-11-30, S3 session 13; words on Wasm, Q-S3-2 and Q-S3-14).
+
+Session 13 (2026-11-30) made the design of row U6a. It changed no code
+file and ran no gate (disk free was below the floor; the USER permitted
+read-only work). The full design is in
+`bylaw-lang-work/s3/u6a/U6a-design.md` and the sites are in
+`U6a-sites.md` of the same folder. Each point is a hypothesis until its
+apply part checks it.
+
+- Q-S3-14, USER 2026-11-30, "Limbs in, pointer out (Recommended)": a
+  word argument is four i64 parameters, limb 0 (the least significant)
+  first, and the entry makes the heap block; a word result is (status,
+  pointer), and the host reads four little-endian i64 limbs at the
+  pointer in the exported memory before the next call. Options not
+  taken: a checked pointer argument; five results. Probe with a control
+  before the ruling (wabt 1.0.39, node v23.10.0): each form gave 36 of
+  36 correct sums.
+- IR: a word value is the address of a block of four words, limb 0
+  first, no tag. No new IR kind and no new `IrOp`: ALLOC with 4 fields,
+  LOAD, ADD, ADD_CARRY, SUB, MUL, EQ. Heap words: a literal 4, `toU256`
+  4, `u256Add` 4, `u256Sub` 4; `u256Le`, `u256Eq`, `addrEq`,
+  `addrToU256`, `toNat` and `u256AddOk` 0.
+- R1: the checker closes "u256Add" and "toNat" (check.c :2525,
+  :2447-2451). The lowering has no test and no trap opcode: the sum
+  wraps and `toNat` takes limb 0.
+- T-5: each four-limb tuple is a `U256`. An `Addr` argument above 2^160
+  - 1 gives (1, POSITION): the position of the argument in the entry,
+  not the index of a Wasm parameter.
+- `IrScalar` gets `IR_SCALAR_U256` and `IR_SCALAR_ADDR`; the `func` line
+  prints `u256` and `addr`; `test/grid.awk` skips such an entry in U6a;
+  each module exports `memory`.
+- Parts: b = words in an entry (the IR comment, `lower.c`, the fixture
+  `test/ir/words.lang` with Nat and Flag entries; the 13 old modules
+  stay byte-identical); c = the host boundary (entry kinds, `wasm.c`,
+  the runner, the grid skip, word rows, T-5 rows); d = the
+  `word_refused` cleanup and the note "U6a DONE".
+- Targets: part b = 1001 + the grid count of the fixture dump, recorded
+  before the gate. Row U6b: its 1211 is stale (it came from 1013); the
+  new target is 1001 + the part b count + 198.
+- Open: O1 which row owns the G1, hash, EC and ZK cases that keep
+  `word_refused`; O2 the text of a word in `langc eval` and in the
+  runner; O3 each gate row or example that expects `REFUSE_WORD` today
+  and lowers after part b.
+- For row U9: docs/host/README.md and SPEC.md O8 need the ABI of
+  Q-S3-14, the `memory` export and the life of a result pointer.
+
+U6a part b DONE (2026-11-30, S3 session 15; words in an entry).
+
+- Code: `src/front/lower.c` lowers the U6a word operations in
+  `lower_stuck` with the helper `word_op` (with `word_block`,
+  `word_lit`, `word_limb`, `word_chain` and `word_eq_at`). A word value
+  is the address of a block of four IR words with no tag word (D1; the
+  comment of `src/ir.h`). The literal (`VAL_WORD`) is an ALLOC of four
+  CONST. `u256MulOk` and the G1, hash, EC and ZK cases keep
+  `word_refused`. No edit of `src/wasm.c`, `src/bound.c`, `Entry`,
+  `IrScalar`, the runner or the grid.
+- H4 corrected (session 14): `lower_canon` gets an operation with too
+  few arguments (a function value). Its U6a cases give `closure(l)`, as
+  the Nat cases do. Only `lower_stuck` lowers a word operation. The
+  design file has the correction (section 2 and H4 of section 8).
+- H1, H2 and H6 are true (session 14): `u256_sub` truncates at 0;
+  `alloc_block` counts 4 words for a word block; the fixture closes.
+- The fixture `test/ir/words.lang` (6 entries, Nat or Flag at the
+  boundary) is in the wasm, scan and differential loop of
+  `test/gate.sh`. `test/scan/expect.txt` has the new row
+  `words total 0`.
+- Controls: the 13 old modules are byte-identical after the apply. The
+  target 1405 (1001 + the grid count 404) was recorded before the gate.
+- Gate GREEN: `wasm: 14 modules valid`, `scan: 14 modules compared, 0
+  trap sites`, `differential: 1405 cases, 0 mismatches`. Each other
+  count line is as in session 12. check-clang passes.
+- Row U6b target: 1405 + 198 = 1603 if part c adds no grid case (HYP).
+- For row U9: part b makes no host document site stale.
+- Next: part c (the host boundary, design sections 4 to 6).
+
+U6a part c DONE (2026-12-01, S3 session 17; words at the host boundary).
+
+- Code: `Entry` has the kinds `EntryKind` (Nat, Flag, U256, Addr) in
+  `param_kind` and `result_kind` (`src/front/check.h`). `entry_of` uses
+  the helper `entry_kind`. `langc eval` reads a U256 argument as the
+  literal text (digits and `u`, or `0x`, 1 to 64 hex digits and `u`)
+  and an Addr argument as `0x` and 40 hex digits (`word_arg`, c1). A
+  word result prints as its normal form (`print_normal`).
+- `IrScalar` has `IR_SCALAR_U256` and `IR_SCALAR_ADDR` (`langc ir`
+  prints `u256` and `addr`). `src/bound.c` adds 32 heap bytes for each
+  word parameter (`param_bytes`, D6).
+- `src/wasm.c` (Q-S3-14): a word parameter is four i64 limbs, limb 0
+  first. In an entry with a word parameter, the IR locals come after
+  the Wasm parameters (the field `base` of `Sink`; `op2` adds it to each
+  local index). The prologue does the T-5 guards on the Wasm parameters
+  (Flag above 1; Addr with limb 3 above 0 or limb 2 above 2^32 - 1;
+  each gives (1, K + 1)). Then it copies each parameter to its IR local
+  (a word goes to a new block of four limbs). A word result is the
+  pointer to its block. Each module exports its memory as `memory` (D7).
+- `test/run-wasm.mjs` (c2): an argument with a final `u` or the prefix
+  `0x` gives four limbs. `NAME@u256` and `NAME@addr` read the result
+  block in the exported memory. `test/grid.awk` skips an entry with a
+  `u256` or `addr` scalar.
+- The fixture `test/ir/words.lang` has 8 new entries (wAdd, wSub, wLe,
+  wEq, wNat, aEq, aU, wMix). `test/gate.sh` has the new `words` rows: 19
+  rows compare `langc eval` and the Wasm result with a literal, and 7
+  rows are T-5 for a word entry (Wasm only).
+- H7 is 0: no def of an old gate file has a U256 or Addr type, so the
+  set of entries of each old file does not change.
+- Controls: the HYP of session 15 (an old module stays byte-identical)
+  is false, because the memory export (D7) changes the export section
+  of each module. The control is the `langc ir` dump: the 13 old
+  modules are byte-identical, and the old 6 entries of `words.lang` are
+  a byte-identical prefix of its new dump. The grid count of
+  `words.lang` stays 404. The target `words: 26 rows checked` was
+  recorded before the gate.
+- Gate GREEN: each of the 13 old count lines is as in session 15
+  (`differential: 1405 cases, 0 mismatches`, `wasm: 14 modules valid`,
+  `scan: 14 modules compared, 0 trap sites`). New line `words: 26 rows
+  checked`. check-clang passes.
+- Row U6b target: 1405 + 198 = 1603 (part c adds no grid case).
+- For row U9 (Q-S3-11: no host document edit now), the stale sites:
+  `docs/host/README.md:100-103` (the entry types; "each parameter and
+  the result is an `i64`"; no memory export) and `docs/PLAN.md:924`
+  (the runner reads the two results; now also `@u256` and `@addr`).
+- Next: part d (the text and the cases of `word_refused`, O1; the scan
+  baseline; the header comment of `test/ir/words.lang`, which says that
+  the grid covers each entry; the note "U6a DONE").
+
+U6a DONE (2026-12-01, S3 session 18; part d closes the unit).
+
+- Code: `word_refused` (`src/front/lower.c`) keeps its two groups of
+  cases (`lower_canon` and `lower_stuck`): `u256MulOk` (row U6b) and
+  the G1, hash, EC and zk operations. Its text now names these
+  operations ("a u256MulOk, G1, hash, EC or zk operation has no Wasm
+  lowering yet"); the old text said that words have no Wasm lowering.
+  The row text "`REFUSE_WORD` goes" is true for the word operations of
+  U6a only: the code stays for the cases above.
+- O1: no S3 row owns the G1, hash, EC and zk cases. The slice table
+  gives the credentials on Wasm to S6; no row names `hash` on Wasm.
+  This stays open for the USER (the U6b design asks it).
+- The scan baseline (`test/scan/expect.txt`) does not change: its row
+  `words total 0` came in part b.
+- The header comment of `test/ir/words.lang` now says that the grid
+  covers the 6 entries of part b; the 8 entries of part c have word
+  parameters or results, and the grid skips them (lines 10-11).
+- Controls: the `langc ir` dumps of the 14 modules are byte-identical
+  (the edits change a refusal text and two comment lines). A probe with
+  `u256MulOk` on run-time values refuses with `REFUSE_WORD` and the new
+  text (before the apply: the old text). Gate GREEN: each of the 14
+  count lines is as in session 17. check-clang passes.
+- For row U9 (Q-S3-11: no host document edit now), the stale sites:
+  `docs/host/README.md:100-103` and `docs/PLAN.md:924` (part c);
+  `SPEC.md:131` (`u256AddOk` and `u256MulOk` refuse with `REFUSE_WORD`
+  until S3) and `SPEC.md:184` (lowering refuses each run-time word).
+- Next: row U6b (`u256Mul`). Target 1405 + 198 = 1603 (the row value
+  1211 is stale); the U6b design computes it again from the dump.
+
+U6b part a (2026-12-01, S3 session 20; part b closes the unit).
+
+- Code: `u256Mul : U256 -> U256 -> U256` in check (a row; the
+  obligation of `u256Add` with `u256_mul`, the guard `u256MulOk` on the
+  same operands and `OBL_HINT_U256_MUL`) and in eval (`overflow` past
+  2^256 - 1, as `u256Add`). The new IR op `IR_OP_MUL_HIGH` (`src/ir.h`)
+  is the high word of the 128-bit product. `src/wasm.c` lowers it from
+  32-bit halves with `i64.shr_u`, `i64.mul`, `i64.sub` and `i64.add`
+  only (no trap opcode, no new opcode, no new local). `word_mul`
+  (`src/front/lower.c`) adds the limb products with a carry count for
+  each limb: `u256Mul` gives the product modulo 2^256, and `u256MulOk`
+  gives EQ of the overflow count and 0. `word_refused` keeps the G1,
+  hash, EC and zk cases with the text "a G1, hash, EC or zk operation
+  has no Wasm lowering until S6".
+- Q-S3-15 (a), USER 2026-12-01: S6 owns the Wasm lowering of `hash`,
+  the G1 operations, `ecAdd`, `ecMul` and the four zk operations, with
+  the credentials on Wasm (the S6 row of the slice table). O1 closes.
+- Fixture and gate: `wMul` and `wMulOk` at the end of
+  `test/ir/words.lang`; 7 rows at the end of the first words list of
+  `test/gate.sh` (eval and node): the carry out of limb 3, a product
+  that fits, the largest product that fits ((2^128 - 1)(2^128 + 1)),
+  MUL_CARRY of limbs 3 and 0, and the term of limbs 1 and 3.
+- Controls: the 13 other `langc ir` dumps are byte-identical, and the
+  old words dump is a prefix of the new one. P1: an unguarded `u256Mul`
+  refuses at check with `OBL_HINT_U256_MUL`. P3: `hash` on run-time
+  words refuses with `REFUSE_WORD` and the new text (before the apply:
+  the old text). check-clang passes. Gate GREEN: the count lines of
+  session 18, with `words: 33 rows checked`.
+- test/scan/expect.txt: the line `words i64.div_u-T8 8` before
+  `words total 0`. These are the guarded `i64.div_u` sites of
+  MUL_CARRY (4 for each `u256MulOk`: wMul and wMulOk); the trap sites
+  stay 0. The U6b design (e) said that the file does not change: wrong.
+- P2: `langc eval` of the unguarded `u256Mul` refuses at check, before
+  eval (TRAPS 39); the eval control is the guarded rows of `wMul`.
+- For row U9 (Q-S3-11: no host document edit now): a new `SPEC.md`
+  row after :125 ("`u256Mul` | `U256 -> U256 -> U256` | The product.
+  Trap in restrict-lang past 2^256 - 1; `u256MulOk a b` discharges
+  it."); `SPEC.md:131` (both now lower on Wasm); `SPEC.md:184`.
+- Next: part b, the grid for words. Target 1405 + 246 = 1651.
+
+U6b DONE (2026-12-01, S3 session 21: part b, the grid for words).
+
+- test/grid.awk: the skip of the word entries goes. A `u256` parameter
+  takes 0u, 1u, (2^64 - 1)u, (2^64)u, (2^128)u and (2^256 - 1)u, and an
+  `addr` parameter the 40-digit text of 0, 1 and 2^160 - 1 (the table
+  `vals` in BEGIN). An entry with a `u256` or `addr` result prints
+  `NAME@u256` or `NAME@addr`; test/run-wasm.mjs reads the result block.
+- test/gate.sh: the grid loop gives `langc eval` the name without
+  `@KIND` (`name=${call%% *}`, then `${name%@*} ${call#"$name"}`; the
+  second part is empty for an entry with no parameter). The comments of
+  test/grid.awk (the `func` rule), test/ir/words.lang :3 and :10-11 and
+  the `words` rows of test/gate.sh change; the rows stay (they test
+  values off the grid). The comment of test/grid.awk :4 stays (Q-S3-11).
+- Controls: no C code changes, and the 14 `langc ir` dumps are
+  byte-identical. The old grid gives 1405 cases on the old dumps (the
+  control), and the new grid gives 1651 on the new dumps before the
+  gate: 1405 + 246 (wAdd, wSub, wLe, wEq, wMul and wMulOk at 6 x 6, wNat
+  6, aEq 3 x 3, aU 3, wMix 2 x 3 x 2). The cases of test/ir/words.lang
+  have 111 `@u256` lines and 12 `@addr` lines. check-clang passes. Gate
+  GREEN: `differential: 1651 cases, 0 mismatches`, the other count lines
+  of part a.
+- The target in the U6b row (1211 = 1013 + 198) is stale: the U6b design
+  (c) gives 1651.
+- For row U9 (Q-S3-11: no host document edit now), the list of design
+  (d): a new `SPEC.md` row after :125 for `u256Mul` (its text is in the
+  note "U6b part a"); `SPEC.md:131` (`u256Mul` and `u256MulOk` now lower
+  on Wasm); `SPEC.md:184`. An rg of the host documents for `1405` and
+  `grid.awk`: `docs/host/README.md:18`, `docs/host/README.md:172`,
+  `docs/host/CAPABILITY.md:45`.
+- Next: row U7, the two `elim` diagnostics.
+
+U7 DONE (2026-12-01, S3 session 22: the two `elim` diagnostics).
+
+- src/front/check.c: `try_check` (a check that leaves no diagnostic on a
+  failure, as `try_infer`) and `elim_count` (the count text, with `1
+  case` for a motive on Unit) come before `rule_elim`. (b) The reverse
+  case: when the motive is on Unit, the argument after the case does not
+  check as a Unit and the next argument is a Sum, the count text gives
+  `found 2`. (c) With too few arguments, a last argument that does not
+  check against the motive domain but checks as the case at its position
+  shows that the call omits the scrutinee: the count text ends in `found
+  2 and no scrutinee`. Otherwise the S2 U6 R2 order stays (the type text
+  of the scrutinee first). Each new path fires only where the old code
+  refused with `TYPE_MISMATCH`.
+- test/check: `elim-reverse.lang` and `elim-no-scrutinee.lang`, two
+  `TYPE_MISMATCH` rows in `expect.txt` (check refusals 59 to 61). Both
+  files refused before U7 with the same code and the type text, so
+  test/gate.sh pins the count text of each (two text pins after the
+  `elim-motive-dom.lang` pin).
+- Controls: the 14 `langc ir` dumps are byte-identical. Probes
+  (s3/u7/U7-probe-pre.txt and U7-probe-post.txt): c0 (Sum, two cases, a
+  scrutinee) and c1 (a motive on Unit with a function result and an
+  extra argument) check before and after; p3 (a motive on Unit, one
+  case, no scrutinee) keeps `TYPE_ARITY` (the min arity of `elim` is 3);
+  the texts of elim-case-count, elim-case-type and elim-motive-dom do
+  not change. check-clang passes. Gate GREEN: `check refusals: 61
+  checked`, the other count lines of U6b.
+- No USER choice: the tail ` and no scrutinee` and the singular `1 case`
+  follow the row. Q-S3-16 stays free.
+- For row U9 (Q-S3-11: no host document edit now): an rg of the host
+  documents for `check refusals`, `59 checked`, `elim: the motive` and
+  the S2 carry names gives `docs/host/README.md:168`.
+- Next: row U8, the S1 items (10) and (11).
+
+U8 DONE (2026-12-01, S3 session 23: the S1 items (10) and (11)).
+
+- Dead branches of the zk glue (S1 item (10)): src/front/blsag.c and
+  blsag.h lose `blsag_sign`, `blsag_verify` and `blsag_hash_point` (no
+  caller since S2 U3: eval.c calls only the `_at` forms) and
+  `ring_point`, whose `w == NULL` arm only those wrappers reached; the
+  signer and the check call `blsag_hash_point_at`, and the nonce roles
+  are the literals 2 and 3 (the `w == NULL` arms 0 and 1 had no input).
+  The header comments of the `_at` forms carry the scheme text.
+  src/front/eval.c: `verdict_yes` names each verdict (no default), so
+  the dead tail `internal("an unknown bLSAG verdict")` goes. KEPT:
+  `internal("a G1 value off the curve")` (the status of
+  `g1_from_words`), `BLSAG_TRAP` (the row `badImg` reaches it).
+- The oracle (S1 item (11), Q-S3-16 (a), USER 2026-12-01, recorded in
+  section 1 (after Q-S3-8)): test/restrict/zk.lang gets `tagO`,
+  `digestO`, `chalO` and `linkO` from the scheme text, with `hash`,
+  `ecAdd`, `ecMul`, `g1X`, `g1Y` and `zkHpAt` only (not the digest,
+  challenge, link or verify code of blsag.c; the primitives are tied to
+  the keccak and BN254 rows; the c values are raw hash words, so no mod
+  r). Rows: `chainA` (the oracle closes `sigA`: c_3 = c_1), `chainMsg`
+  and `chainCtx` (message 8 or context 6 does not close), and the eval
+  row `zk c3A` (restrict evals 74 to 75). Not covered: H_p (Fp square
+  roots) and the signer nonces (mod r products).
+- Controls: the 14 `langc ir` dumps are byte-identical (the zk ops have
+  no Wasm lowering). Probes (s3/u8/U8-probe-pre.txt, U8-probe-post.txt):
+  zk, rules and charter check before and after; the eval of `sigA`, `k0`
+  and `p0` is the same; `c3A` gives c_1 after and is refused before.
+  check-clang passes. Gate GREEN: `restrict evals: 75 checked`, the
+  other count lines of U7.
+- For row U9 (Q-S3-11): an rg of the host documents for the removed
+  names, `keccak oracle`, `independent oracle`, `restrict evals` and `74
+  checked` finds no line, so U8 adds nothing for row U9.
+- Next: row U9, the S3 close.
+
+U9 DONE (2026-12-01, S3 session 24: the documents of the flag layout).
+
+- Q-S3-11 (a), one pass. docs/host/README.md: the `eval` text (no
+  `trap` result), the entry types (`U256` and `Addr`, the `memory`
+  export, four limbs in, a pointer out; Q-S3-14), the two results
+  (Q-S3-13), the `Nat` obligation, the proof text, the section "Lazy
+  traps" (now "No traps (rule R1)", with the USER rulings as the
+  decision record), the Wasm layout (a fixed memory with no
+  `memory.grow`, the allocation bound, the decode of a `Flag`, field K
+  in word 1 + K, the total tag switch) and the gate table (the 14 count
+  lines of session 23). docs/host/CAPABILITY.md: the `natAdd`
+  obligation, one word for each value, the grid text, the gate count (1651
+  cases on 14 modules). SPEC.md: the
+  deviation text (now none), the `u256Mul` row, the `u256AddOk` row
+  (both lower on Wasm), the entry and memory text, the type table
+  (`Addr`, `Map K V`, the entry result), the `REFUSE_WORD` text (the
+  G1, hash, EC and zk operations until S6) and the probe facts.
+  probe/CAPABILITY.md:76 and :145 (the trap sites in the past tense),
+  domain/README.md:36 and formers/tcc-wasm.md:10 (no trap flag).
+- Fix call: the wide host rg of run 1 found two old lines outside the
+  row list (probe/CAPABILITY.md:76, an `eval` `trap` result;
+  docs/host/CAPABILITY.md:72, the old gate counts). Run 2 is GREEN.
+- The comments with "trap tail" in test/check/trap-up.lang,
+  test/check/trap-bind.lang and test/r1/spine-trap.lang now name the
+  open overflow obligation (REFUSE_TRAP); the line counts stay.
+- KEPT: the DONE notes of earlier sessions (for example :924) are
+  records of their sessions; the comment of test/grid.awk:4 (Q-S3-11).
+- Controls: U9 changes no code. The 14 `langc ir` dumps are
+  byte-identical; check-clang passes; an rg of the six host documents
+  for the old flag layout text finds no line. Gate GREEN: the 14 count
+  lines of session 23 (`restrict evals: 75 checked`, `differential:
+  1651 cases, 0 mismatches`, `scan: 14 modules compared, 0 trap
+  sites`, `gate: 0 failures`).
+
+S3 CLOSED (2026-12-01, S3 session 24). Each S3 row is DONE (U0 to U9).
+The commit message is bylaw-lang-work/s3/S3-commit-msg.txt, and the
+USER commits. Next: slice S4 (section 7: the cost bound, `budget_left`,
+`Underfunded`, the bound in the ABI); its units and its questions
+(section 11) come in the S4 design session.
+
 ## 8. Open questions (S1, RULED 2026-11-23)
 
 Each question has a recommended answer (a). The USER ruled all nine on
@@ -605,3 +1382,90 @@ Each question has a recommended answer (a). The USER ruled all six on
 - S2 build tier. (a) Hand build, as in S1. (b) wf-builder Fable xhigh
   after the Fable reset (2026-11-27 07:00 PT). (c) wf-builder opus xhigh
   now (the Tiers fallback).
+
+## 10. Open questions (S3, RULED 2026-11-29)
+
+Each question has a recommended answer (a). The USER ruled all eight on
+2026-11-29: (a) for Q-S3-1, Q-S3-2, Q-S3-3, Q-S3-5, Q-S3-7 and Q-S3-8,
+and (b) for Q-S3-4 and Q-S3-6. Section 1 holds the answers. The S2 close
+note in section 7 gives carry items (a) through (e).
+
+- Q-S3-1. What eval does with the branches of `flagIf` (carry (a)).
+  (a) Evaluate the flag, then evaluate only the selected branch. Preserve
+  partial application and the use of `flagIf` as a value. Wasm already
+  puts each branch in its own IR buffer (`src/front/lower.c:781-790`),
+  so the two targets then agree. (b) Keep
+  strict evaluation and keep a trap value for the branch that the
+  flag drops. Both forms remove the trap statement from the Wasm IR.
+- Q-S3-2. Where Wasm stores the four limbs of a `U256` (SPEC O8).
+  (a) Give each live value four i64 slots in fixed linear memory, as a
+  heap block. The kit writes Wasm 1.0, which has no multi-value
+  results, so a function can return one i64 only (`src/wasm.c:1-21`).
+  An `Addr` uses the same four-slot form. (b) Keep the four limbs in
+  i64 locals while they are live. Use fixed linear memory for compound
+  values, function results and the host boundary.
+- Q-S3-3. Who builds S3. The S2 hand-build ruling ended with S2.
+  The Tiers rule names wf-builder (Fable xhigh, opus xhigh fallback).
+  In s18 the two fix builders (Fable, then opus) stopped on the
+  safeguards classifier. (a) Extend the hand-build ruling to S3.
+  (b) wf-builder Fable xhigh, opus xhigh fallback; a builder that stops
+  is a HALT (Tiers rule). (c) Wait for a fresh session, then try (b)
+  again.
+- Q-S3-4. When to fix the two `elim` diagnostics (carry (b) and (c)).
+  (a) Defer both to a later checker unit. This gives time to tell a
+  missing scrutinee or a motive on the wrong domain from an `elim`
+  result that takes more arguments. (b) Give both fixes and their
+  regression rows a unit in S3.
+- Q-S3-5. When to add the `u256Mul` eval built-in (carry (d)).
+  (a) Add it in S3 with the Wasm word operations. Reuse the checker
+  obligation and compare the product at the fit boundary in both
+  targets. Add its SPEC row. (b) Defer the operation. Keep
+  `u256MulOk` in the S3 word tests.
+- Q-S3-6. When to close S1 items (10) and (11) (carry (e)).
+  (a) Put the dead zk glue branches and the independent bLSAG oracle
+  in S6 with the credential work. (b) Give both an S3 unit.
+- Q-S3-7. The two open S2 review findings in the test fixtures (A and
+  B). (A) `stepT` in `test/restrict/mirror.lang` and
+  `test/restrict/rules.lang` tests `u256AddOk` before `addrEq f t`, so a
+  self-transfer whose `bal + x` overflows gives `refused 2`. The fix
+  tests `addrEq f t` first and returns the unchanged state. (B) `stepM`
+  in both files tests `natAddOk (now e) lockD` also when `x = 0`, so a
+  zero mint near `now = 2^64 - 1` gives `refused 2`. The fix tests
+  `u256Eq x 0u` first. (a) Put both fixes in the first S3 unit, with one
+  regression row each (a self-transfer that overflows; a zero mint near
+  the largest `now`). (b) The USER fixes them by hand outside S3.
+- Q-S3-8. The heap size in S3 (T-4). Section 2 says that the cost
+  bound gives the largest heap, but the cost bound comes in S4. The S3
+  row needs a fixed memory now. (a) S3 adds an allocation bound pass on
+  the lowered IR: a constant number of heap words for each entry. An
+  entry with no constant bound (for example, a list whose length comes
+  from an argument) refuses with `REFUSE_LOWER` and a fix hint (add a
+  `natLe` bound). The module memory has minimum = maximum = the largest
+  entry bound in pages. Each load and store is then in range. S4 reuses
+  the pass for the cost bound. (b) A fixed memory at the current cap
+  (16384 pages, minimum = maximum) and no `memory.grow`; the allocator
+  gives a typed `refused` code when the next block does not fit.
+  (c) Move T-4 to S4: S3 keeps `memory.grow` and its trap, and the S3
+  scan admits only that site until S4.
+- Q-S3-9 (added 2026-11-29 in S3 s5; RULED the same day: stuck value).
+  What eval gives for a closed operation that overflows, now that the
+  trap value kinds are gone (U2). The first U2 form gave `internal`,
+  and the gate was RED: `test/r1/types.lang` holds
+  `natAdd 18446744073709551615 1` in the type of the event `Counted`,
+  and the checker evaluates a type before `check_traps` runs.
+  (a) Stuck value: the operation stays a stuck operation (`VAL_STUCK`
+  with its arguments), as an open term does. The type check continues,
+  `check_traps` refuses with `REFUSE_TRAP`, and each fixture row stays
+  the same. (b) Obligations first. (c) Keep `internal` and edit the
+  rows.
+- Q-S3-10 (added 2026-11-29 in S3 s6; RULED the same day: edit fixture
+  line 4). With the stuck value of Q-S3-9, `erased` in
+  `test/r1/types.lang` fails with `TYPE_REFL`: its `refl` is between
+  `natAdd 18446744073709551615 1` and
+  `natMul 18446744073709551615 2`, which were equal in S2 only
+  because each was the trap value. (a) Edit fixture line 4: each side
+  gets the form `(fun (n : Nat) => 0) (...)`, as lines 2 and 3 have;
+  the rows of `test/r1/expect.txt` do not change. (b) Conv rule for
+  overflows: `conv_values` makes two closed operations that overflow
+  equal; this is the trap value again in conv. (c) Stop and hand off
+  with the question open.

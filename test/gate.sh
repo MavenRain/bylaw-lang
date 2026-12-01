@@ -65,6 +65,19 @@ if ! rg -q -F 'expected a term of type Sum Unit Unit, found a term of type Unit'
   fail=$((fail + 1))
 fi
 
+# S3 U7: the reverse elim case and an elim call with no scrutinee get the count text.
+build/langc check test/check/elim-reverse.lang 2>"$tmp/err" >/dev/null || true
+if ! rg -q -F 'elim: the motive is on Unit, so it needs 1 case before the scrutinee; found 2' "$tmp/err"; then
+  echo "FAIL elim-reverse.lang: the message does not give the count text"
+  fail=$((fail + 1))
+fi
+
+build/langc check test/check/elim-no-scrutinee.lang 2>"$tmp/err" >/dev/null || true
+if ! rg -q -F 'elim: the motive is on Sum Unit Unit, so it needs 2 cases before the scrutinee; found 2 and no scrutinee' "$tmp/err"; then
+  echo "FAIL elim-no-scrutinee.lang: the message does not give the count text"
+  fail=$((fail + 1))
+fi
+
 # Each line of test/eval/expect.txt is `FILE NAME [ARGS] => OUTPUT`. `langc eval`
 # must exit 0 and print OUTPUT with no diagnostic.
 evals=0
@@ -198,9 +211,9 @@ esac
 got=$(build/langc eval test/ir/lazy.lang lazy 3 2>&1) || true
 [ "$got" = "3" ] || { echo "FAIL lazy.lang: want 3, got $got"; fail=$((fail + 1)); }
 build/langc ir test/ir/lazy.lang > /dev/null || { echo "FAIL lazy.lang: ir"; fail=$((fail + 1)); }
-for want in "foldOnes 3:6" "mapUp 3:18" "bindUp 3:36" "filterUp 5:3" "stackSum 3:15" \
+for want in "foldOnes 3:6" "mapUp 3:18" "filterUp 5:3" "stackSum 3:15" \
   "shortHead 5:1" "shortSum 5:3" "shortSum 2:3" "filterSkip 2:3" "filterSkip 5:12" \
-  "bindSkip 5:1" "stackTop 0:7" "stackTop 2:5"; do
+  "stackTop 0:7" "stackTop 2:5"; do
   call=${want%%:*}
   status=0
   got=$(build/langc eval test/ir/spine.lang ${call% *} ${call#* } 2>"$tmp/err") || status=$?
@@ -228,6 +241,33 @@ case "$status:$first" in
   "1:langc: REFUSE_ENTRY: "*) ;;
   *) echo "FAIL entry.lang: want exit 1 and REFUSE_ENTRY, got exit $status: $first"; fail=$((fail + 1)) ;;
 esac
+# S3 U4 (T-4): an entry with no constant heap bound refuses. Each row is
+# `FILE:REASON`. The file checks. `langc ir` and `langc build` refuse with
+# REFUSE_LOWER, and the message has REASON. bind-walk.lang keeps the eval
+# results of the entries that moved from spine.lang.
+for row in "bind-walk:a list walk is in a loop" "unbounded:add a natLe bound"; do
+  f=test/ir/${row%%:*}.lang
+  why=${row#*:}
+  status=0
+  build/langc check "$f" > /dev/null || status=$?
+  [ "$status" -eq 0 ] || { echo "FAIL $f: check exit $status"; fail=$((fail + 1)); }
+  status=0
+  first=$(build/langc ir "$f" 2>&1 > /dev/null) || status=$?
+  case "$status:$first" in
+    "1:langc: REFUSE_LOWER: "*"$why"*) ;;
+    *) echo "FAIL $f: ir: want exit 1 and REFUSE_LOWER ($why), got exit $status: $first"; fail=$((fail + 1)) ;;
+  esac
+  status=0
+  first=$(build/langc build "$f" -o "$tmp/refuse.wasm" 2>&1 > /dev/null) || status=$?
+  case "$status:$first" in
+    "1:langc: REFUSE_LOWER: "*"$why"*) ;;
+    *) echo "FAIL $f: build: want exit 1 and REFUSE_LOWER ($why), got exit $status: $first"; fail=$((fail + 1)) ;;
+  esac
+done
+for want in "bindUp 3:36" "bindSkip 5:1"; do
+  got=$(build/langc eval test/ir/bind-walk.lang ${want%%:*} 2>&1) || true
+  [ "$got" = "${want#*:}" ] || { echo "FAIL bind-walk.lang ${want%%:*}: want ${want#*:}, got $got"; fail=$((fail + 1)); }
+done
 
 # The Wasm target: each module builds and is valid. Then the differential: on
 # the grid of test/grid.awk, node and `langc eval` give the same result for
@@ -235,7 +275,11 @@ esac
 wasms=0
 cases=0
 mismatches=0
-for f in examples/*.lang test/ir/spine.lang test/ir/lazy.lang test/ir/proof-trap.lang; do
+# S3 U1: the opcode scan of each module (PLAN section 2). Refuse mode since
+# U5: exit 1 (a trap opcode) and exit 2 (a decode error) are failures.
+scans=0
+: >"$tmp/scan.txt"
+for f in examples/*.lang test/ir/spine.lang test/ir/lazy.lang test/ir/proof-trap.lang test/ir/words.lang; do
   w="$tmp/$(basename "$f" .lang).wasm"
   wasms=$((wasms + 1))
   if ! build/langc build "$f" -o "$w" 2>"$tmp/w.err" || ! wasm-validate "$w" 2>>"$tmp/w.err" ||
@@ -244,11 +288,22 @@ for f in examples/*.lang test/ir/spine.lang test/ir/lazy.lang test/ir/proof-trap
     fail=$((fail + 1))
     continue
   fi
+  # S3 U4 (T-4): the memory does not grow: its minimum is its maximum.
+  mem=$(wasm-objdump -x "$w" | awk '$2 == "memory[0]" && $3 == "pages:" { r = (substr($4, 9) == substr($5, 5)) ? "same" : $4 " " $5; print r }')
+  [ "$mem" = "same" ] || { echo "FAIL wasm $f: memory minimum and maximum: want the same, got $mem"; fail=$((fail + 1)); }
+  status=0
+  build/langc scan "$w" >"$tmp/scan.out" 2>"$tmp/w.err" || status=$?
+  [ "$status" -eq 0 ] || { echo "FAIL scan $f: exit $status: $(head -n 1 "$tmp/w.err")$(head -n 1 "$tmp/scan.out")"; fail=$((fail + 1)); }
+  awk -v m="$(basename "$f" .lang)" '$1 == "count" { print m, $2, $3 }' "$tmp/scan.out" >>"$tmp/scan.txt"
+  scans=$((scans + 1))
   build/langc ir "$f" | awk -f test/grid.awk >"$tmp/cases.txt"
   : >"$tmp/want.txt"
   while read -r call; do
     status=0
-    want=$(build/langc eval "$f" $call 2>/dev/null) || status=$?
+    # S3 U6b part b: a grid NAME can end in @KIND (a word result); `langc eval`
+    # takes NAME. ${call#"$name"} is empty for an entry with no parameter.
+    name=${call%% *}
+    want=$(build/langc eval "$f" ${name%@*} ${call#"$name"} 2>/dev/null) || status=$?
     [ "$status" -eq 0 ] || want="eval-exit-$status"
     echo "$want" >>"$tmp/want.txt"
   done <"$tmp/cases.txt"
@@ -265,9 +320,87 @@ for f in examples/*.lang test/ir/spine.lang test/ir/lazy.lang test/ir/proof-trap
 done
 echo "wasm: $wasms modules valid"
 echo "differential: $cases cases, $mismatches mismatches"
-# A Flag argument larger than 1 traps (langc eval refuses it with EVAL_ARGS).
-got=$(node test/run-wasm.mjs "$tmp/entries.wasm" pick 2 4 9 2>&1) || true
-[ "$got" = "trap" ] || { echo "FAIL wasm pick 2 4 9: want trap, got $got"; fail=$((fail + 1)); }
+cmp -s "$tmp/scan.txt" test/scan/expect.txt ||
+  { echo "FAIL scan: the counts differ from test/scan/expect.txt, first $(diff "$tmp/scan.txt" test/scan/expect.txt | head -n 2 | tr '\n' ' ')"; fail=$((fail + 1)); }
+echo "scan: $scans modules compared, $(awk '$2 == "total" { n += $3 } END { print n + 0 }' "$tmp/scan.txt") trap sites"
+# S3 U5 (T-5, Q-S3-13): the argument decode is total. A Flag argument larger
+# than 1 gives the typed refusal with the position of the first such argument
+# (langc eval refuses the call with EVAL_ARGS). The rows with a number are
+# controls. test/ir/decode.lang has a Flag parameter at each position.
+status=0
+build/langc check test/ir/decode.lang >/dev/null 2>"$tmp/w.err" || status=$?
+build/langc build test/ir/decode.lang -o "$tmp/decode.wasm" 2>>"$tmp/w.err" || status=$?
+wasm-validate "$tmp/decode.wasm" 2>>"$tmp/w.err" || status=$?
+build/langc scan "$tmp/decode.wasm" >/dev/null 2>>"$tmp/w.err" || status=$?
+[ "$status" -eq 0 ] || { echo "FAIL decode.lang: check, build, validate or scan: exit $status: $(head -n 1 "$tmp/w.err")"; fail=$((fail + 1)); }
+decodes=0
+for row in "entries:pick 2 4 9:refused 1" "entries:pick 18446744073709551615 4 9:refused 1" "entries:pick 1 4 9:4" \
+  "decode:mix 2 7 0:refused 1" "decode:mix 0 7 2:refused 3" "decode:mix 2 7 2:refused 1" "decode:mix 1 7 1:7" \
+  "decode:mix 0 7 1:1" "decode:late 7 2 0:refused 2" "decode:late 7 1 2:refused 3" "decode:late 7 2 2:refused 2" \
+  "decode:late 7 0 18446744073709551615:refused 3" "decode:late 2 1 0:2"; do
+  call=${row#*:}
+  got=$(node test/run-wasm.mjs "$tmp/${row%%:*}.wasm" ${call%%:*} 2>&1) || true
+  [ "$got" = "${call#*:}" ] || { echo "FAIL wasm ${row%%:*} ${call%%:*}: want ${call#*:}, got $got"; fail=$((fail + 1)); }
+  decodes=$((decodes + 1))
+done
+echo "decode: $decodes rows checked"
+# The entry named memory keeps its name and returns a word in the alternate export.
+got=$(node test/run-wasm.mjs "$tmp/decode.wasm" memory@u256 18446744073709551617u 2>&1) || true
+[ "$got" = "18446744073709551617u" ] ||
+  { echo "FAIL wasm decode memory: want 18446744073709551617u, got $got"; fail=$((fail + 1)); }
+# S3 U6a part c (D6, D7, c1, c2): the word parameters and results of
+# test/ir/words.lang at values off the grid (since S3 U6b part b, test/grid.awk
+# covers these entries too). A row is "NAME[@KIND] ARGS:WANT". The rows of the
+# first list also run `langc eval` (NAME without @KIND). The second list is T-5
+# for an Addr argument (limb 3 above 0, or limb 2 above 2^32 - 1): node only.
+words=0
+for row in "wAdd@u256 1u 18446744073709551615u:18446744073709551616u" \
+  "wAdd@u256 340282366920938463463374607431768211456u 340282366920938463463374607431768211456u:680564733841876926926749214863536422912u" \
+  "wAdd@u256 115792089237316195423570985008687907853269984665640564039457584007913129639935u 1u:0u" \
+  "wSub@u256 0u 1u:0u" \
+  "wSub@u256 18446744073709551616u 1u:18446744073709551615u" \
+  "wLe 6277101735386680763835789423207666416102355444464034512896u 12554203470773361527671578846415332832204710888928069025792u:1" \
+  "wLe 12554203470773361527671578846415332832204710888928069025792u 6277101735386680763835789423207666416102355444464034512896u:0" \
+  "wEq 6277101735386680763835789423207666416102355444464034512896u 12554203470773361527671578846415332832204710888928069025792u:0" \
+  "wEq 12554203470773361527671578846415332832204710888928069025792u 12554203470773361527671578846415332832204710888928069025792u:1" \
+  "wNat 0xFFFFFFFFFFFFFFFFu:18446744073709551615" \
+  "wNat 18446744073709551616u:0" \
+  "aU@u256 0x0000000000000000000000000000000000000000:0u" \
+  "aU@u256 0x0000000000000000000000000000000000000001:1u" \
+  "aU@u256 0xffffffffffffffffffffffffffffffffffffffff:1461501637330902918203684832716283019655932542975u" \
+  "aEq 0x00000000000000000000000000000000000000AA 0x00000000000000000000000000000000000000aa:1" \
+  "aEq 0x00000000000000000000000000000000000000aa 0xffffffffffffffffffffffffffffffffffffffff:0" \
+  "wMix@addr 1 0x00000000000000000000000000000000000000aa 0:0x00000000000000000000000000000000000000aa" \
+  "wMix@addr 0 0x00000000000000000000000000000000000000aa 0:0x0000000000000000000000000000000000000000" \
+  "wMix@addr 0 0x00000000000000000000000000000000000000aa 1:0x00000000000000000000000000000000000000aa" \
+  "wMulOk 38597363079105398475569845292127082745062626459081465749169587243381715632128u 3u:0" \
+  "wMulOk 38597363079105398474000569858280412554103679103279549145143998382265707003904u 3u:1" \
+  "wMul@u256 38597363079105398474000569858280412554103679103279549145143998382265707003904u 3u:115792089237316195422001709574841237662311037309838647435431995146797121011712u" \
+  "wMulOk 340282366920938463463374607431768211455u 340282366920938463463374607431768211457u:1" \
+  "wMul@u256 340282366920938463463374607431768211455u 340282366920938463463374607431768211457u:115792089237316195423570985008687907853269984665640564039457584007913129639935u" \
+  "wMulOk 57896044618658097711785492504343953926634992332820282019728792003956564819968u 2u:0" \
+  "wMulOk 18446744073709551616u 6277101735386680763835789423207666416102355444464034512896u:0"; do
+  call=${row%%:*}
+  name=${call%% *}
+  got=$(build/langc eval test/ir/words.lang ${name%@*} ${call#* } 2>&1) || true
+  [ "$got" = "${row#*:}" ] || { echo "FAIL eval words $call: want ${row#*:}, got $got"; fail=$((fail + 1)); }
+  got=$(node test/run-wasm.mjs "$tmp/words.wasm" $call 2>&1) || true
+  [ "$got" = "${row#*:}" ] || { echo "FAIL wasm words $call: want ${row#*:}, got $got"; fail=$((fail + 1)); }
+  words=$((words + 1))
+done
+for row in "aEq 0x10000000000000000000000000000000000000000 0x1:refused 1" \
+  "aEq 0x1 0x10000000000000000000000000000000000000000:refused 2" \
+  "aEq 0x10000000000000000000000000000000000000000 0x10000000000000000000000000000000000000000:refused 1" \
+  "aEq 0x1000000000000000000000000000000000000000000000000 0x1:refused 1" \
+  "wMix@addr 2 0x00000000000000000000000000000000000000aa 0:refused 1" \
+  "wMix@addr 0 0x10000000000000000000000000000000000000000 0:refused 2" \
+  "wMix@addr 0 0x00000000000000000000000000000000000000aa 2:refused 3"; do
+  call=${row%%:*}
+  got=$(node test/run-wasm.mjs "$tmp/words.wasm" $call 2>&1) || true
+  [ "$got" = "${row#*:}" ] || { echo "FAIL wasm words $call: want ${row#*:}, got $got"; fail=$((fail + 1)); }
+  words=$((words + 1))
+done
+echo "words: $words rows checked"
 rm -rf "$tmp"
 
 # design/DESIGN.md keeps the USER request byte-exact, so the scan skips it.

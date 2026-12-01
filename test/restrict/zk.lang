@@ -46,6 +46,20 @@ def sameVerdict : (x : U256) -> Eq Flag (verdictWithX x) (verdictWithX x) := fun
 def rejectsImage : Eq Flag flagNo flagNo := (fun (x : U256) => sameVerdict x) 1u
 
 -- Finding 11, guest part: the key image of sigA from a second path (ecMul and zkHpAt), not from blsag_sign_at.
--- The chain c_1, s_i has no independent oracle yet (it needs a keccak oracle).
+-- The chain c_1, s_i: the oracle rows at the end of the file (S3 U8, Q-S3-16).
 def imgA : G1 := ecMul (zkHpAt p0 7u) k0
 def sigOracle : Eq (List U256) sigA (cons c1A (cons s0A (cons s1A (cons (g1X imgA) (cons (g1Y imgA) nil))))) := refl
+
+-- S3 U8 (S1 item (11), Q-S3-16 (a)): an oracle for the bLSAG chain, written from the scheme text of
+-- src/front/blsag.h with hash, ecAdd, ecMul, g1X, g1Y and zkHpAt only; it does not use the digest,
+-- challenge, link or verify code of blsag.c. The tag is the word of the ASCII bytes "orbit".
+def tagO : U256 := 478660422004u
+def digestO : G1 -> G1 -> U256 := fun (a : G1) => fun (b : G1) => hash (hash (hash (g1X a) (g1Y a)) (g1X b)) (g1Y b)
+def chalO : U256 -> U256 -> U256 -> G1 -> G1 -> G1 -> U256 := fun (d : U256) => fun (w : U256) => fun (m : U256) => fun (i : G1) => fun (l : G1) => fun (r : G1) => hash (hash (hash (hash (hash (hash (hash (hash (hash tagO d) w) m) (g1X i)) (g1Y i)) (g1X l)) (g1Y l)) (g1X r)) (g1Y r)
+def linkO : U256 -> U256 -> U256 -> G1 -> G1 -> U256 -> U256 -> U256 := fun (d : U256) => fun (w : U256) => fun (m : U256) => fun (i : G1) => fun (p : G1) => fun (s : U256) => fun (c : U256) => chalO d w m i (ecAdd (ecMul g s) (ecMul p c)) (ecAdd (ecMul (zkHpAt p w) s) (ecMul i c))
+def dA : U256 := digestO p0 p1
+def c2A : U256 := linkO dA 7u 9u imgA p0 s0A c1A
+def c3A : U256 := linkO dA 7u 9u imgA p1 s1A c2A
+def chainA : Eq U256 c3A c1A := refl
+def chainMsg : Eq Flag (u256Eq (linkO dA 7u 8u imgA p1 s1A (linkO dA 7u 8u imgA p0 s0A c1A)) c1A) flagNo := refl
+def chainCtx : Eq Flag (u256Eq (linkO dA 6u 9u imgA p1 s1A (linkO dA 6u 9u imgA p0 s0A c1A)) c1A) flagNo := refl

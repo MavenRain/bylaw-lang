@@ -1,0 +1,427 @@
+/* The allocation bound pass (S3 U4, PLAN row T-4; rulings Q-S3-8 (a) and
+   Q-S3-12 (a)). `ir_heap_bound` gives a constant upper bound of the heap
+   bytes of one call of an entry. With this bound a target gives its memory
+   a fixed size, and its allocator has no test and no trap. The pass has no
+   target code. It counts a word as 8 bytes (Wasm, the only target of S3).
+
+   The pass walks the IR one time in statement sequence. Its state is an
+   upper bound of each local and of the heap bytes in use. A Nat parameter
+   has no bound. A `le` test gives a bound: in the true block of
+   `if le(lX, e)`, and of `if lT` after `lT := le(lX, e)`, local X is not
+   larger than the bound of e. An IF and a SWITCH take the larger state of
+   their arms. A loop adds the bound of its count times the heap bytes of
+   one walk of its body. `cells` (the fuel of a list walk) is the heap bytes
+   in use divided by 24.
+
+   The pass refuses an entry when a loop that allocates has no constant
+   count, when a list walk is in a loop (the heap bytes of one run of the
+   outer loop are then not the same for each run), and when the bound is
+   larger than the limit. */
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "bound.h"
+
+#define TOP UINT64_MAX /* no bound */
+#define WORD_BYTES 8u
+#define CELL_BYTES 24u /* a cons block: the tag and 2 fields */
+
+/* In rank sequence: `refuse` keeps the reason of the highest rank. */
+typedef enum {
+  WHY_NONE,
+  WHY_LIMIT,
+  WHY_COUNT,
+  WHY_WALK
+} Why;
+
+typedef struct {
+  uint64_t *bound; /* an upper bound of each local */
+  uint64_t *limit; /* limit[t]: see fact */
+  uint32_t *fact;  /* fact[t] = x + 1: when local t is not 0, local x <= limit[t]; 0 = no record */
+  uint64_t heap;   /* an upper bound of the heap bytes in use */
+} State;
+
+typedef struct {
+  uint32_t locals;
+  int oom;
+  Why why;
+} Pass;
+
+/* The write sites of a loop body. */
+typedef struct {
+  uint8_t *sites; /* for each local: 0, 1, or 2 = more than 1 */
+  uint8_t *adds;  /* 1: the last site is `x := add(x, CONST)` outside each inner loop */
+  uint64_t *step; /* the CONST of that site */
+} Writes;
+
+static uint64_t sat_add(uint64_t a, uint64_t b) { return (a > TOP - b) ? TOP : a + b; }
+
+static uint64_t sat_mul(uint64_t a, uint64_t b) { return (a != 0 && b > TOP / a) ? TOP : a * b; }
+
+static uint64_t larger(uint64_t a, uint64_t b) { return a > b ? a : b; }
+
+static uint64_t smaller(uint64_t a, uint64_t b) { return a < b ? a : b; }
+
+static const char *why_text(Why why) {
+  switch (why) {
+    case WHY_NONE:
+      return "";
+    case WHY_LIMIT:
+      return "the bound is larger than the heap limit of the host; make the natLe bound smaller";
+    case WHY_COUNT:
+      return "a loop that allocates has no constant count; add a natLe bound";
+    case WHY_WALK:
+      return "a list walk is in a loop (this host gives a bound only to a walk outside each loop)";
+  }
+  return "";
+}
+
+static uint64_t refuse(Pass *p, Why why) {
+  if (why > p->why) p->why = why;
+  return TOP;
+}
+
+static int state_new(Pass *p, State *s) {
+  size_t n = (size_t)p->locals + 1;
+  s->bound = calloc(n, sizeof *s->bound);
+  s->limit = calloc(n, sizeof *s->limit);
+  s->fact = calloc(n, sizeof *s->fact);
+  s->heap = 0;
+  if (s->bound == NULL || s->limit == NULL || s->fact == NULL) p->oom = 1;
+  return !p->oom;
+}
+
+static void state_free(State *s) {
+  free(s->bound);
+  free(s->limit);
+  free(s->fact);
+}
+
+static void state_set(const Pass *p, State *to, const State *from) {
+  size_t n = p->locals;
+  memcpy(to->bound, from->bound, n * sizeof *to->bound);
+  memcpy(to->limit, from->limit, n * sizeof *to->limit);
+  memcpy(to->fact, from->fact, n * sizeof *to->fact);
+  to->heap = from->heap;
+}
+
+static int state_copy(Pass *p, State *to, const State *from) {
+  if (!state_new(p, to)) return 0;
+  state_set(p, to, from);
+  return 1;
+}
+
+static int writes_new(Pass *p, Writes *w) {
+  size_t n = (size_t)p->locals + 1;
+  w->sites = calloc(n, sizeof *w->sites);
+  w->adds = calloc(n, sizeof *w->adds);
+  w->step = calloc(n, sizeof *w->step);
+  if (w->sites == NULL || w->adds == NULL || w->step == NULL) p->oom = 1;
+  return !p->oom;
+}
+
+static void writes_free(Writes *w) {
+  free(w->sites);
+  free(w->adds);
+  free(w->step);
+}
+
+/* A write of local x: each record with x is not true after it. */
+static void forget(const Pass *p, State *s, uint32_t x) {
+  uint32_t t;
+  s->fact[x] = 0;
+  for (t = 0; t < p->locals; t++) {
+    if (s->fact[t] == x + 1) s->fact[t] = 0;
+  }
+}
+
+static uint64_t op_bound(IrOp op, uint64_t a, uint64_t b) {
+  switch (op) {
+    case IR_OP_ADD:
+      return sat_add(a, b);
+    case IR_OP_SUB:
+      return a;
+    case IR_OP_MUL:
+      return sat_mul(a, b);
+    case IR_OP_EQ:
+    case IR_OP_LE:
+    case IR_OP_ADD_CARRY:
+    case IR_OP_MUL_CARRY:
+      return 1;
+    case IR_OP_MUL_HIGH: /* S3 U6b: no bound from the operand bounds */
+      return TOP;
+  }
+  return TOP;
+}
+
+/* `loops` is the count of the loops around the expression. */
+static uint64_t expr_bound(Pass *p, const State *s, const IrExpr *e, unsigned loops) {
+  switch (e->kind) {
+    case IR_EXPR_CONST:
+      return e->value;
+    case IR_EXPR_LOCAL:
+      return s->bound[e->local];
+    case IR_EXPR_BINARY: {
+      uint64_t a = expr_bound(p, s, e->left, loops);
+      return op_bound(e->op, a, expr_bound(p, s, e->right, loops));
+    }
+    case IR_EXPR_LOAD:
+      (void)expr_bound(p, s, e->left, loops);
+      return TOP;
+    case IR_EXPR_CELLS:
+      return loops > 0 ? refuse(p, WHY_WALK) : s->heap / CELL_BYTES;
+  }
+  return TOP;
+}
+
+/* local := e. `lT := le(lX, e2)` makes the record (T, X, the bound of e2). */
+static void set_local(Pass *p, State *s, uint32_t local, const IrExpr *e, unsigned loops) {
+  uint64_t value = expr_bound(p, s, e, loops);
+  int test = e->kind == IR_EXPR_BINARY && e->op == IR_OP_LE && e->left->kind == IR_EXPR_LOCAL && e->left->local != local;
+  uint64_t limit = test ? expr_bound(p, s, e->right, loops) : 0;
+  forget(p, s, local);
+  s->bound[local] = value;
+  if (test) {
+    s->fact[local] = e->left->local + 1;
+    s->limit[local] = limit;
+  }
+}
+
+static void alloc_block(Pass *p, State *s, const IrStmt *st, unsigned loops) {
+  size_t k;
+  for (k = 0; k < st->field_count; k++) (void)expr_bound(p, s, st->fields[k], loops);
+  forget(p, s, st->local);
+  s->bound[st->local] = TOP;
+  s->heap = sat_add(s->heap, sat_mul((uint64_t)st->field_count, WORD_BYTES));
+}
+
+/* The true block of `if e`: a `le` test, and a local with a record, give a
+   bound to the left local of the test. */
+static void narrow(Pass *p, State *s, const IrExpr *e, unsigned loops) {
+  int direct = e->kind == IR_EXPR_BINARY && e->op == IR_OP_LE && e->left->kind == IR_EXPR_LOCAL;
+  int record = e->kind == IR_EXPR_LOCAL && s->fact[e->local] != 0;
+  if (direct) {
+    uint32_t x = e->left->local;
+    s->bound[x] = smaller(s->bound[x], expr_bound(p, s, e->right, loops));
+  }
+  if (record) {
+    uint32_t x = s->fact[e->local] - 1;
+    s->bound[x] = smaller(s->bound[x], s->limit[e->local]);
+  }
+}
+
+/* The state after two arms: the larger bound of each local, the larger
+   heap, and each record that is in the two arms. */
+static void join(const Pass *p, State *s, const State *other) {
+  uint32_t t;
+  for (t = 0; t < p->locals; t++) {
+    s->bound[t] = larger(s->bound[t], other->bound[t]);
+    s->limit[t] = larger(s->limit[t], other->limit[t]);
+    if (s->fact[t] != other->fact[t]) s->fact[t] = 0;
+  }
+  s->heap = larger(s->heap, other->heap);
+}
+
+static int is_step(const IrStmt *st) {
+  const IrExpr *e = st->expr;
+  return e->kind == IR_EXPR_BINARY && e->op == IR_OP_ADD && e->left->kind == IR_EXPR_LOCAL &&
+         e->left->local == st->local && e->right->kind == IR_EXPR_CONST;
+}
+
+static void note(Writes *w, uint32_t x, int add, uint64_t step) {
+  w->sites[x] = (uint8_t)(w->sites[x] < 2 ? w->sites[x] + 1 : 2);
+  w->adds[x] = (uint8_t)add;
+  w->step[x] = step;
+}
+
+static void collect(Writes *w, const IrBlock *b, int inner);
+
+static void collect_stmt(Writes *w, const IrStmt *st, int inner) {
+  size_t k;
+  switch (st->kind) {
+    case IR_STMT_SET: {
+      int add = !inner && is_step(st);
+      note(w, st->local, add, add ? st->expr->right->value : 0);
+      return;
+    }
+    case IR_STMT_ALLOC:
+      note(w, st->local, 0, 0);
+      return;
+    case IR_STMT_IF:
+      collect(w, &st->body, inner);
+      collect(w, &st->otherwise, inner);
+      return;
+    case IR_STMT_SWITCH:
+      for (k = 0; k < st->arm_count; k++) collect(w, &st->arms[k], inner);
+      return;
+    case IR_STMT_REPEAT:
+    case IR_STMT_WHILE:
+      note(w, st->counter, 0, 0);
+      collect(w, &st->body, 1);
+      return;
+    case IR_STMT_RETURN:
+      return;
+  }
+}
+
+/* Each write site of a loop body: a SET, an ALLOC, the counter of an inner
+   loop. `inner` is 1 in an inner loop. */
+static void collect(Writes *w, const IrBlock *b, int inner) {
+  size_t i;
+  for (i = 0; i < b->count; i++) collect_stmt(w, b->items[i], inner);
+}
+
+static int grows(const Writes *w, uint32_t x) { return w->sites[x] == 1 && w->adds[x] != 0; }
+
+/* The bound in each run of a local that the body writes: a local with one
+   site `x := add(x, CONST)` grows by CONST for each run at most. Each other
+   local has no bound at the body start. */
+static uint64_t grown(const Writes *w, const State *s, uint32_t x, uint64_t runs) {
+  return grows(w, x) ? sat_add(s->bound[x], sat_mul(w->step[x], runs)) : TOP;
+}
+
+static void walk_block(Pass *p, State *s, const IrBlock *b, unsigned loops);
+
+static void walk_if(Pass *p, State *s, const IrStmt *st, unsigned loops) {
+  State other;
+  (void)expr_bound(p, s, st->expr, loops);
+  if (state_copy(p, &other, s)) {
+    narrow(p, s, st->expr, loops);
+    walk_block(p, s, &st->body, loops);
+    walk_block(p, &other, &st->otherwise, loops);
+    join(p, s, &other);
+  }
+  state_free(&other);
+}
+
+/* One more arm of a SWITCH: from the start state, then the join. */
+static void walk_arm(Pass *p, State *s, const State *start, const IrBlock *arm, unsigned loops) {
+  State other;
+  if (state_copy(p, &other, start)) {
+    walk_block(p, &other, arm, loops);
+    join(p, s, &other);
+  }
+  state_free(&other);
+}
+
+static void walk_switch(Pass *p, State *s, const IrStmt *st, unsigned loops) {
+  State start;
+  size_t k;
+  (void)expr_bound(p, s, st->expr, loops);
+  if (st->arm_count == 0) return;
+  if (state_copy(p, &start, s)) {
+    walk_block(p, s, &st->arms[0], loops);
+    for (k = 1; k < st->arm_count; k++) walk_arm(p, s, &start, &st->arms[k], loops);
+  }
+  state_free(&start);
+}
+
+/* The loop after its allocations. One walk of the body gives the heap bytes
+   of one run. A record of a local that the body writes is not true in the
+   body and after the loop. */
+static void run_loop(Pass *p, State *s, const IrStmt *st, unsigned loops, uint64_t runs, Writes *w, State *body) {
+  uint64_t base = s->heap;
+  uint32_t x;
+  collect(w, &st->body, 0);
+  for (x = 0; x < p->locals; x++) {
+    if (w->sites[x] != 0) forget(p, s, x);
+  }
+  state_set(p, body, s);
+  for (x = 0; x < p->locals; x++) {
+    if (w->sites[x] != 0) body->bound[x] = grown(w, s, x, runs);
+  }
+  walk_block(p, body, &st->body, loops + 1);
+  for (x = 0; x < p->locals; x++) {
+    if (w->sites[x] != 0) s->bound[x] = grows(w, x) ? grown(w, s, x, runs) : larger(s->bound[x], body->bound[x]);
+  }
+  if (runs == TOP && body->heap > base) (void)refuse(p, WHY_COUNT);
+  s->heap = sat_add(base, sat_mul(runs, body->heap - base));
+}
+
+/* REPEAT and WHILE: `runs` is the bound of the count at the loop start. */
+static void walk_loop(Pass *p, State *s, const IrStmt *st, unsigned loops) {
+  uint64_t runs = expr_bound(p, s, st->expr, loops);
+  Writes w;
+  State body;
+  int ready = writes_new(p, &w);
+  ready = state_new(p, &body) && ready;
+  forget(p, s, st->counter);
+  s->bound[st->counter] = runs;
+  if (ready) run_loop(p, s, st, loops, runs, &w, &body);
+  writes_free(&w);
+  state_free(&body);
+}
+
+static void walk_stmt(Pass *p, State *s, const IrStmt *st, unsigned loops) {
+  switch (st->kind) {
+    case IR_STMT_SET:
+      set_local(p, s, st->local, st->expr, loops);
+      return;
+    case IR_STMT_ALLOC:
+      alloc_block(p, s, st, loops);
+      return;
+    case IR_STMT_IF:
+      walk_if(p, s, st, loops);
+      return;
+    case IR_STMT_SWITCH:
+      walk_switch(p, s, st, loops);
+      return;
+    case IR_STMT_REPEAT:
+    case IR_STMT_WHILE:
+      walk_loop(p, s, st, loops);
+      return;
+    case IR_STMT_RETURN:
+      (void)expr_bound(p, s, st->expr, loops);
+      return;
+  }
+}
+
+static void walk_block(Pass *p, State *s, const IrBlock *b, unsigned loops) {
+  size_t i;
+  for (i = 0; i < b->count && !p->oom; i++) walk_stmt(p, s, b->items[i], loops);
+}
+
+static uint64_t param_bound(IrScalar kind) {
+  switch (kind) {
+    case IR_SCALAR_NAT:
+      return TOP;
+    case IR_SCALAR_FLAG:
+      return 1;
+    case IR_SCALAR_U256:
+    case IR_SCALAR_ADDR:
+      return TOP;
+  }
+  return TOP;
+}
+
+/* S3 U6a part c (D6): the prologue copies each word parameter to a new block
+   of four words. */
+static uint64_t param_bytes(IrScalar kind) {
+  switch (kind) {
+    case IR_SCALAR_NAT:
+    case IR_SCALAR_FLAG:
+      return 0;
+    case IR_SCALAR_U256:
+    case IR_SCALAR_ADDR:
+      return 32;
+  }
+  return 32;
+}
+
+IrHeapBound ir_heap_bound(const IrFunc *fn, uint64_t limit, uint64_t *bytes, const char **why) {
+  Pass p = {fn->local_count, 0, WHY_NONE};
+  State s;
+  size_t k;
+  if (state_new(&p, &s)) {
+    for (k = 0; k < fn->param_count; k++) s.bound[k] = param_bound(fn->params[k]);
+    walk_block(&p, &s, &fn->body, 0);
+    for (k = 0; k < fn->param_count; k++) s.heap += s.heap > UINT64_MAX - 32u ? 0u : param_bytes(fn->params[k]);
+  }
+  if (s.heap > limit) (void)refuse(&p, WHY_LIMIT);
+  *bytes = s.heap;
+  *why = why_text(p.why);
+  state_free(&s);
+  if (p.oom) return IR_HEAP_BOUND_OOM;
+  return p.why == WHY_NONE ? IR_HEAP_BOUND_OK : IR_HEAP_BOUND_NONE;
+}

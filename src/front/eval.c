@@ -29,7 +29,7 @@ static const char *const OP_NAMES[] = {
   [OP_NAT_ADD_OK] = "natAddOk", [OP_NAT_MUL_OK] = "natMulOk",
   [OP_U256_ADD_OK] = "u256AddOk", [OP_U256_MUL_OK] = "u256MulOk",
   [OP_FLAG_IF] = "flagIf", [OP_PROJ] = "?",
-  [OP_U256_ADD] = "u256Add", [OP_U256_SUB] = "u256Sub", [OP_U256_LE] = "u256Le",
+  [OP_U256_ADD] = "u256Add", [OP_U256_SUB] = "u256Sub", [OP_U256_MUL] = "u256Mul", [OP_U256_LE] = "u256Le",
   [OP_U256_EQ] = "u256Eq", [OP_TO_U256] = "toU256", [OP_TO_NAT] = "toNat",
   [OP_ADDR_EQ] = "addrEq", [OP_ADDR_TO_U256] = "addrToU256", [OP_HASH] = "hash",
   [OP_EC_ADD] = "ecAdd", [OP_EC_MUL] = "ecMul",
@@ -55,7 +55,7 @@ static const unsigned char OP_ARITY[] = {
   [OP_CONG] = 2, [OP_NAT_ADD] = 2, [OP_NAT_SUB] = 2, [OP_NAT_MUL] = 2,
   [OP_NAT_EQ] = 2, [OP_NAT_LE] = 2, [OP_FLAG_IF] = 3, [OP_PROJ] = 1,
   [OP_NAT_ADD_OK] = 2, [OP_NAT_MUL_OK] = 2, [OP_U256_ADD_OK] = 2, [OP_U256_MUL_OK] = 2,
-  [OP_U256_ADD] = 2, [OP_U256_SUB] = 2, [OP_U256_LE] = 2, [OP_U256_EQ] = 2,
+  [OP_U256_ADD] = 2, [OP_U256_SUB] = 2, [OP_U256_MUL] = 2, [OP_U256_LE] = 2, [OP_U256_EQ] = 2,
   [OP_TO_U256] = 1, [OP_TO_NAT] = 1, [OP_ADDR_EQ] = 2, [OP_ADDR_TO_U256] = 1, [OP_HASH] = 2,
   [OP_EC_ADD] = 2, [OP_EC_MUL] = 2,
   [OP_ZK_KEY] = 1, [OP_ZK_HP_AT] = 2, [OP_ZK_SIGN_AT] = 4, [OP_ZK_VERIFY_AT] = 4,
@@ -66,7 +66,6 @@ static const unsigned char OP_ARITY[] = {
 
 typedef enum {
   SCRUT_VALUE,
-  SCRUT_TRAP,
   SCRUT_NEUTRAL
 } Scrut;
 
@@ -76,7 +75,7 @@ typedef struct {
   uint32_t cap;
 } ValBuf;
 
-/* A list value: its cons cells, then the end (nil, a trap or a neutral). */
+/* A list value: its cons cells, then the end (nil or a neutral). */
 typedef struct {
   const Value *const *cells;
   uint32_t count;
@@ -136,15 +135,14 @@ const Value *val_word(Machine *m, uint64_t sort, const U256 *word) {
   return v;
 }
 
-static const Value *val_trap(Machine *m) {
-  return new_value(m, VAL_TRAP);
-}
-
-/* S2 U5 (T-10): eval reduces the operands of flagIf before it picks one, so
-   form F makes a trap value in the branch that it drops. check_traps refuses
-   each open obligation before eval, so no trap value reaches print_result. */
-static const Value *overflow(Machine *m) {
-  return val_trap(m);
+/* S3 U2 (Q-S3-1 (a), Q-S3-9): eval has no trap value. flagIf evaluates only
+   the branch that its flag selects (eval_flag_if). A closed operation that
+   overflows stays a stuck operation (VAL_STUCK with its arguments), as an
+   open one does. The checker evaluates a type before check_traps runs, so
+   the overflow must not stop the type check. check_traps then refuses the
+   obligation (REFUSE_TRAP) and gives the fix hint. */
+static const Value *overflow(Machine *m, Op op, const Value *const *a, uint32_t n) {
+  return val_op(m, VAL_STUCK, op, 0, 0, a, n);
 }
 
 const Value *val_var(Machine *m, uint32_t level) {
@@ -269,8 +267,6 @@ const Value *def_value(Machine *m, uint32_t index) {
 
 static Scrut scrut_of(const Value *v) {
   switch (v->kind) {
-  case VAL_TRAP:
-    return SCRUT_TRAP;
   case VAL_VAR:
   case VAL_APP:
   case VAL_STUCK:
@@ -287,13 +283,10 @@ static Scrut scrut_of(const Value *v) {
   return SCRUT_VALUE;
 }
 
-/* 1 when the scrutinee S stops the operation: a trap gives the trap, a
-   neutral S gives the stuck operation. */
+/* 1 when the scrutinee S stops the operation: a neutral S gives the stuck
+   operation. */
 static int blocked(Machine *m, const Value *s, Op op, uint32_t inst, uint32_t field, const Value *const *a, uint32_t n, const Value **out) {
   switch (scrut_of(s)) {
-  case SCRUT_TRAP:
-    *out = s;
-    return 1;
   case SCRUT_NEUTRAL:
     *out = val_op(m, VAL_STUCK, op, inst, field, a, n);
     return 1;
@@ -355,12 +348,10 @@ static const Value *build_list(Machine *m, const Value *const *items, uint32_t c
   return acc;
 }
 
-/* The end of a list result: nil stays nil, a trap stays a trap, a neutral
-   end gives OP FIRST END. */
+/* The end of a list result: nil stays nil, a neutral end gives OP FIRST
+   END. */
 static const Value *list_tail(Machine *m, const Value *tail, Op op, uint32_t inst, const Value *first) {
   switch (scrut_of(tail)) {
-  case SCRUT_TRAP:
-    return tail;
   case SCRUT_NEUTRAL:
     return make(m, VAL_STUCK, op, inst, 2, first, tail, NULL);
   case SCRUT_VALUE:
@@ -376,8 +367,6 @@ const Value *apply_value(Machine *m, const Value *fn, const Value *arg) {
   switch (fn->kind) {
   case VAL_LAM:
     return closure_apply(m, fn, arg);
-  case VAL_TRAP:
-    return fn;
   case VAL_VAR:
   case VAL_APP:
   case VAL_STUCK:
@@ -537,8 +526,6 @@ static const Value *bind_list(Machine *m, const Value *const *a, uint32_t n) {
       return NULL;
     if (scrut_of(t.tail) == SCRUT_NEUTRAL)
       return val_op(m, VAL_STUCK, OP_BIND, CARRIER_LIST, 0, a, n);
-    if (scrut_of(t.tail) == SCRUT_TRAP)
-      return build_list(m, out.items, out.count, t.tail);
   }
   return build_list(m, out.items, out.count, list_tail(m, s.tail, OP_BIND, CARRIER_LIST, a[1]));
 }
@@ -581,9 +568,6 @@ static const Value *reduce_fold_list(Machine *m, const Value *const *a) {
   if (!spine_of(m, a[2], &s))
     return NULL;
   switch (scrut_of(s.tail)) {
-  case SCRUT_TRAP:
-    acc = s.tail;
-    break;
   case SCRUT_NEUTRAL:
     acc = make(m, VAL_STUCK, OP_FOLD_LIST, 0, 3, a[0], a[1], s.tail);
     break;
@@ -618,8 +602,6 @@ static const Value *fold_family(Machine *m, uint32_t family, const Value *const 
   if (x == NULL)
     return NULL;
   switch (scrut_of(x)) {
-  case SCRUT_TRAP:
-    return x;
   case SCRUT_NEUTRAL:
     return stuck_fold(m, family, cases, ncases, x);
   case SCRUT_VALUE:
@@ -650,9 +632,6 @@ static int unfold_end(Machine *m, const Value *g, uint64_t left, const Value *se
     return 1;
   }
   switch (scrut_of(p)) {
-  case SCRUT_TRAP:
-    *tail = p;
-    return 1;
   case SCRUT_NEUTRAL:
     *tail = make(m, VAL_STUCK, OP_UNFOLD, 0, 3, g, val_nat(m, left), seed);
     return 1;
@@ -717,8 +696,6 @@ static const Value *filter_list(Machine *m, const Value *const *a) {
     if (test == NULL)
       return NULL;
     switch (scrut_of(test)) {
-    case SCRUT_TRAP:
-      return build_list(m, kept.items, kept.count, test);
     case SCRUT_NEUTRAL:
       return build_list(m, kept.items, kept.count, make(m, VAL_STUCK, OP_FILTER, CARRIER_LIST, 2, a[0], s.cells[i], NULL));
     case SCRUT_VALUE:
@@ -755,12 +732,8 @@ static const Value *reduce_proof(Machine *m, Op op, const Value *const *a, uint3
   return result;
 }
 
-/* 1 when both arguments are numbers. Else *OUT is the trap or the stuck
-   operation. */
+/* 1 when both arguments are numbers. Else *OUT is the stuck operation. */
 static int nat_args(Machine *m, Op op, const Value *const *a, uint32_t n, uint64_t *x, uint64_t *y, const Value **out) {
-  *out = a[0]->kind == VAL_TRAP ? a[0] : a[1];
-  if (a[0]->kind == VAL_TRAP || a[1]->kind == VAL_TRAP)
-    return 0;
   if (blocked(m, a[0], op, 0, 0, a, n, out) || blocked(m, a[1], op, 0, 0, a, n, out))
     return 0;
   if (a[0]->kind != VAL_NAT || a[1]->kind != VAL_NAT) {
@@ -778,7 +751,7 @@ static const Value *nat_add(Machine *m, const Value *const *a, uint32_t n) {
   uint64_t y = 0;
   if (!nat_args(m, OP_NAT_ADD, a, n, &x, &y, &out))
     return out;
-  return x + y < x ? overflow(m) : val_nat(m, x + y);
+  return x + y < x ? overflow(m, OP_NAT_ADD, a, n) : val_nat(m, x + y);
 }
 
 static const Value *nat_sub(Machine *m, const Value *const *a, uint32_t n) {
@@ -796,7 +769,7 @@ static const Value *nat_mul(Machine *m, const Value *const *a, uint32_t n) {
   uint64_t y = 0;
   if (!nat_args(m, OP_NAT_MUL, a, n, &x, &y, &out))
     return out;
-  return y != 0 && x > UINT64_MAX / y ? overflow(m) : val_nat(m, x * y);
+  return y != 0 && x > UINT64_MAX / y ? overflow(m, OP_NAT_MUL, a, n) : val_nat(m, x * y);
 }
 
 static const Value *nat_test(Machine *m, Op op, const Value *const *a, uint32_t n) {
@@ -819,16 +792,10 @@ static const Value *nat_fit(Machine *m, Op op, const Value *const *a, uint32_t n
   return flag(m, op == OP_NAT_ADD_OK ? x + y >= x : (y == 0 || x <= UINT64_MAX / y));
 }
 
-/* 1 when each argument is a value of the kind WANT. Else *OUT is the trap or
-   the stuck operation. */
+/* 1 when each argument is a value of the kind WANT. Else *OUT is the stuck
+   operation. */
 static int word_args(Machine *m, Op op, ValKind want, const Value *const *a, uint32_t n, const Value **out) {
   uint32_t i;
-  for (i = 0; i < n; i++) {
-    if (a[i]->kind == VAL_TRAP) {
-      *out = a[i];
-      return 0;
-    }
-  }
   for (i = 0; i < n; i++) {
     if (blocked(m, a[i], op, 0, 0, a, n, out))
       return 0;
@@ -850,13 +817,13 @@ static const Value *word_value(Machine *m, const U256 *x) {
   return val_word(m, WORD_U256, w);
 }
 
-/* u256Add traps on an overflow; u256Sub stops at 0. */
+/* u256Add and u256Mul stay stuck on an overflow (see overflow); u256Sub stops at 0. */
 static const Value *u256_arith(Machine *m, Op op, const Value *const *a, uint32_t n, int (*fn)(U256 *, const U256 *, const U256 *)) {
   const Value *out;
   U256 r;
   if (!word_args(m, op, VAL_WORD, a, n, &out))
     return out;
-  return fn(&r, a[0]->word, a[1]->word) ? word_value(m, &r) : overflow(m);
+  return fn(&r, a[0]->word, a[1]->word) ? word_value(m, &r) : overflow(m, op, a, n);
 }
 
 /* u256Le, u256Eq and addrEq. */
@@ -871,7 +838,7 @@ static const Value *word_test(Machine *m, Op op, const Value *const *a, uint32_t
 
 /* u256AddOk and u256MulOk (S2 U1a): flagYes when the sum or the product is
    at most 2^256 - 1. FN is u256_add or u256_mul (front/u256.c); each returns
-   0 on an overflow. There is no u256Mul builtin: u256MulOk is a test only. */
+   0 on an overflow. u256Mul (S3 U6b) is stuck where u256MulOk says no. */
 static const Value *word_fit(Machine *m, Op op, const Value *const *a, uint32_t n, int (*fn)(U256 *, const U256 *, const U256 *)) {
   const Value *out;
   U256 r;
@@ -904,12 +871,8 @@ static const Value *hash_words(Machine *m, const Value *const *a, uint32_t n) {
   return word_value(m, &r);
 }
 
-/* An open curve op stays stuck; a trap argument wins (restrict-lang opaque). */
+/* An open curve op stays stuck (restrict-lang opaque). */
 static const Value *opaque(Machine *m, Op op, const Value *const *a, uint32_t n) {
-  for (uint32_t i = 0; i < n; i++) {
-    if (a[i]->kind == VAL_TRAP)
-      return a[i];
-  }
   return val_op(m, VAL_STUCK, op, 0, 0, a, n);
 }
 
@@ -953,23 +916,6 @@ static const Value *ec_op(Machine *m, Op op, const Value *const *a, uint32_t n) 
    or outside the ring gives none from zkSignAt; a bad ring or a key image
    off the curve gives flagNo from zkVerifyAt. */
 
-/* The trap among the arguments, or NULL. */
-static const Value *trap_arg(const Value *const *a, uint32_t n) {
-  uint32_t i;
-  for (i = 0; i < n; i++) {
-    if (a[i]->kind == VAL_TRAP)
-      return a[i];
-  }
-  return NULL;
-}
-
-/* A trap in a point itself or either coordinate, or NULL. */
-static const Value *point_trap(const Value *v) {
-  if (v->kind == VAL_TRAP)
-    return v;
-  return val_is(v, OP_PAIR) ? trap_arg(v->args, 2u) : NULL;
-}
-
 /* The G1 (X, Y) for small words: g1Gen is (1, 2) and the point at infinity
    is (0, 0) (S2 U3). A G1 value keeps the S1 form, a pair of two words. */
 static const Value *ev_g1_words(Machine *m, uint64_t x, uint64_t y) {
@@ -984,10 +930,7 @@ static const Value *ev_g1_words(Machine *m, uint64_t x, uint64_t y) {
    (0, 0), else none (a coordinate at or above p or a point off the curve).
    An open word keeps the call stuck. */
 static const Value *ev_g1_of(Machine *m, const Value *const *a, uint32_t n) {
-  const Value *out = trap_arg(a, n);
   G1 p;
-  if (out != NULL)
-    return out;
   if (a[0]->kind != VAL_WORD || a[1]->kind != VAL_WORD)
     return opaque(m, OP_G1_OF, a, n);
   if (!g1_from_words(&p, a[0]->word, a[1]->word))
@@ -1003,14 +946,10 @@ static const Value *ev_g1_part(Machine *m, Op op, const Value *const *a, uint32_
 
 /* 1 when V is a closed word or point list (a cons chain to nil). Its
    elements go to ITEMS (at most CAP) and *COUNT gets its length, capped at
-   CAP + 1. A trap in the spine, an element or a point coordinate goes to
-   *TRAP; this must propagate rather than becoming an open application. */
-static int closed_list(const Value *v, const Value **items, uint32_t cap, uint32_t *count, const Value **trap) {
+   CAP + 1. */
+static int closed_list(const Value *v, const Value **items, uint32_t cap, uint32_t *count) {
   uint32_t k = 0;
   while (val_is(v, OP_CONS)) {
-    *trap = point_trap(v->args[0]);
-    if (*trap != NULL)
-      return 0;
     if (k < cap)
       items[k] = v->args[0];
     if (k <= cap)
@@ -1018,8 +957,6 @@ static int closed_list(const Value *v, const Value **items, uint32_t cap, uint32
     v = v->args[1];
   }
   *count = k;
-  if (v->kind == VAL_TRAP)
-    *trap = v;
   return val_is(v, OP_NIL);
 }
 
@@ -1028,9 +965,8 @@ static int closed_list(const Value *v, const Value **items, uint32_t cap, uint32
 static int zk_ring(Machine *m, Op op, const Value *const *a, uint32_t n, const Value *bad, G1 *ring, uint32_t *count, const Value **out) {
   const Value *items[BLSAG_RING_MAX + 1u];
   uint32_t i;
-  if (!closed_list(a[0], items, BLSAG_RING_MAX, count, out)) {
-    if (*out == NULL)
-      *out = opaque(m, op, a, n);
+  if (!closed_list(a[0], items, BLSAG_RING_MAX, count)) {
+    *out = opaque(m, op, a, n);
     return 0;
   }
   if (*count == 0 || *count > BLSAG_RING_MAX) {
@@ -1052,6 +988,21 @@ static int zk_ring(Machine *m, Op op, const Value *const *a, uint32_t n, const V
   return 1;
 }
 
+/* 1 when the bLSAG verdict accepts (S3 U8: the switch names each verdict and
+   leaves no dead tail). */
+static int verdict_yes(BlsagVerdict v) {
+  int yes = 0;
+  switch (v) {
+  case BLSAG_ACCEPT:
+    yes = 1;
+    break;
+  case BLSAG_REJECT:
+  case BLSAG_TRAP:
+    break;
+  }
+  return yes;
+}
+
 static const Value *zk_hp_term(Machine *m, const Value *pt, const Value *ctx);
 
 /* zkHpAt P w: H_p(P) at the context w (Q-S5-1 (a)). An open point (a pair
@@ -1059,16 +1010,11 @@ static const Value *zk_hp_term(Machine *m, const Value *pt, const Value *ctx);
    lowers it as the H_p loop (restrict-lang S7, Q-S7-14 (e1)). A point that
    is not a pair stays opaque. */
 static const Value *zk_hp_at(Machine *m, const Value *const *a, uint32_t n) {
-  const Value *out = point_trap(a[0]);
   G1 p;
   G1 h;
   U256 x;
   U256 y;
   uint32_t counter = 0;
-  if (out == NULL)
-    out = trap_arg(a + 1, 1u);
-  if (out != NULL)
-    return out;
   if (!val_is(a[0], OP_PAIR))
     return opaque(m, OP_ZK_HP_AT, a, n);
   if (!closed_point(a[0]) || a[1]->kind != VAL_WORD)
@@ -1083,10 +1029,7 @@ static const Value *zk_hp_at(Machine *m, const Value *const *a, uint32_t n) {
 
 /* zkKey i: the test key hash(tag, i) mod r. */
 static const Value *zk_key(Machine *m, const Value *const *a, uint32_t n) {
-  const Value *out = trap_arg(a, n);
   U256 w;
-  if (out != NULL)
-    return out;
   if (a[0]->kind != VAL_NAT)
     return opaque(m, OP_ZK_KEY, a, n);
   blsag_key(&w, a[0]->nat);
@@ -1096,13 +1039,11 @@ static const Value *zk_key(Machine *m, const Value *const *a, uint32_t n) {
 /* zkSignAt ring x w m (H_p at w): some of the list c_1, s_1 to s_n, I.x,
    I.y, or none for a bad ring or a bad signer key x (S2 U3). */
 static const Value *zk_sign(Machine *m, Op op, const Value *const *a, uint32_t n) {
-  const Value *out = trap_arg(a, n);
+  const Value *out = NULL;
   G1 ring[BLSAG_RING_MAX];
   U256 sig[BLSAG_RING_MAX + 3u];
   uint32_t count = 0;
   uint32_t i;
-  if (out != NULL)
-    return out;
   if (a[1]->kind != VAL_WORD || a[2]->kind != VAL_WORD || a[3]->kind != VAL_WORD)
     return opaque(m, op, a, n);
   if (!zk_ring(m, op, a, n, constant(m, OP_NONE), ring, &count, &out))
@@ -1139,9 +1080,8 @@ static const Value *zk_node(Machine *m, Op op, const Value *a, const Value *b, c
    zkVerifyAt with open or closed words (restrict-lang S7, Q-S7-5 (a)). PTS
    (BLSAG_RING_MAX + 1 slots) gets the pairs and *COUNT the length. */
 static int zk_ring_terms(const Value *v, const Value **pts, uint32_t *count) {
-  const Value *trap = NULL;
   uint32_t i;
-  if (!closed_list(v, pts, BLSAG_RING_MAX, count, &trap) || *count == 0 || *count > BLSAG_RING_MAX)
+  if (!closed_list(v, pts, BLSAG_RING_MAX, count) || *count == 0 || *count > BLSAG_RING_MAX)
     return 0;
   for (i = 0; i < *count; i++) {
     if (!val_is(pts[i], OP_PAIR))
@@ -1173,7 +1113,7 @@ static const Value *zk_hp_term(Machine *m, const Value *pt, const Value *ctx) {
 }
 
 /* The verifier term of a stuck zkVerify with a closed ring (S8 B3a, Q-B3
-   ruling (a)): blsag_verify unrolled for n over ecAdd, ecMul, hash, u256Le,
+   ruling (a)): blsag_verify_at unrolled for n over ecAdd, ecMul, hash, u256Le,
    u256Eq, first, second, pair and flagIf, so the lowering emits 6n precompile
    calls. The ring points, the H_i table, D, the tag and r minus 1 are closed
    words of the term. The chain is the challenge fold of front/blsag.c: tag,
@@ -1253,7 +1193,7 @@ static const Value *zk_unroll(Machine *m, const Value *const *pts, uint32_t n, c
    zk_unroll can expand the verifier over an open context, message, scalar
    or ring coordinate. An open key image keeps the call stuck. */
 static const Value *zk_verify(Machine *m, Op op, const Value *const *a, uint32_t n) {
-  const Value *out = trap_arg(a, n);
+  const Value *out = NULL;
   const Value *items[BLSAG_RING_MAX + 4u];
   const Value *pts[BLSAG_RING_MAX + 1u];
   G1 ring[BLSAG_RING_MAX];
@@ -1265,8 +1205,6 @@ static const Value *zk_verify(Machine *m, Op op, const Value *const *a, uint32_t
   int open = 0;
   int ring_open = 0;
   int terms_ok;
-  if (out != NULL)
-    return out;
   terms_ok = zk_ring_terms(a[0], pts, &terms);
   if (terms_ok) {
     for (i = 0; i < terms; i++) {
@@ -1276,8 +1214,8 @@ static const Value *zk_verify(Machine *m, Op op, const Value *const *a, uint32_t
   }
   if (a[1]->kind != VAL_WORD || a[2]->kind != VAL_WORD)
     open = 1;
-  if (!closed_list(a[3], items, BLSAG_RING_MAX + 3u, &len, &out))
-    return out != NULL ? out : opaque(m, op, a, n);
+  if (!closed_list(a[3], items, BLSAG_RING_MAX + 3u, &len))
+    return opaque(m, op, a, n);
   for (i = 0; i < len && i < BLSAG_RING_MAX + 3u; i++) {
     if (items[i]->kind != VAL_WORD)
       open = 1;
@@ -1292,15 +1230,7 @@ static const Value *zk_verify(Machine *m, Op op, const Value *const *a, uint32_t
     return zk_unroll(m, pts, count, a, items);
   for (i = 0; i < len; i++)
     sig[i] = *items[i]->word;
-  switch (blsag_verify_at(ring, count, a[1]->word, a[2]->word, sig)) {
-  case BLSAG_ACCEPT:
-    return flag(m, 1);
-  case BLSAG_REJECT:
-    return flag(m, 0);
-  case BLSAG_TRAP:
-    return flag(m, 0);
-  }
-  return internal(m, "an unknown bLSAG verdict");
+  return flag(m, verdict_yes(blsag_verify_at(ring, count, a[1]->word, a[2]->word, sig)));
 }
 
 static const Value *to_u256(Machine *m, const Value *const *a, uint32_t n) {
@@ -1313,12 +1243,13 @@ static const Value *to_u256(Machine *m, const Value *const *a, uint32_t n) {
 }
 
 /* toNat x (restrict-lang S7, Q-S7-4 (a)): the Nat of x (uint64 on the ABI).
-   A value above 18446744073709551615 traps: no truncation, no wrapping. */
+   A value above 18446744073709551615 stays a stuck operation (see
+   overflow): no truncation, no wrapping. */
 static const Value *to_nat(Machine *m, const Value *const *a, uint32_t n) {
   const Value *out;
   if (!word_args(m, OP_TO_NAT, VAL_WORD, a, n, &out))
     return out;
-  return (a[0]->word->limb[1] | a[0]->word->limb[2] | a[0]->word->limb[3]) != 0 ? overflow(m) : val_nat(m, a[0]->word->limb[0]);
+  return (a[0]->word->limb[1] | a[0]->word->limb[2] | a[0]->word->limb[3]) != 0 ? overflow(m, OP_TO_NAT, a, n) : val_nat(m, a[0]->word->limb[0]);
 }
 
 /* addrToU256 a (S2, R20): the same word in the U256 sort. */
@@ -1542,6 +1473,8 @@ static const Value *reduce_op(Machine *m, Op op, uint32_t inst, uint32_t field, 
     return u256_arith(m, op, a, n, u256_add);
   case OP_U256_SUB:
     return u256_arith(m, op, a, n, u256_sub);
+  case OP_U256_MUL:
+    return u256_arith(m, op, a, n, u256_mul);
   case OP_U256_LE:
   case OP_U256_EQ:
   case OP_ADDR_EQ:
@@ -1588,11 +1521,29 @@ static const Value *reduce_op(Machine *m, Op op, uint32_t inst, uint32_t field, 
   return internal(m, "an unknown operation");
 }
 
+/* S3 U2 (Q-S3-1 (a)): flagIf evaluates the flag, then only the branch that
+   the flag selects. An open flag evaluates both branches into the stuck
+   operation, so quote and conv get the same terms as before. */
+static const Value *eval_flag_if(Machine *m, const Env *env, const Core *c, const Value **args) {
+  args[0] = eval_core(m, env, c->args[0]);
+  if (args[0] == NULL)
+    return NULL;
+  if (val_is(args[0], OP_FLAG_YES))
+    return eval_core(m, env, c->args[1]);
+  if (val_is(args[0], OP_FLAG_NO))
+    return eval_core(m, env, c->args[2]);
+  args[1] = eval_core(m, env, c->args[1]);
+  args[2] = args[1] == NULL ? NULL : eval_core(m, env, c->args[2]);
+  return args[2] == NULL ? NULL : reduce_op(m, c->op, c->inst, c->field, args, c->argc);
+}
+
 static const Value *eval_op(Machine *m, const Env *env, const Core *c) {
   const Value **args = arena_alloc(m->arena, ((size_t)c->argc + 1u) * sizeof *args);
   uint32_t i;
   if (args == NULL)
     return oom(m);
+  if (c->op == OP_FLAG_IF && c->argc == 3u)
+    return eval_flag_if(m, env, c, args);
   for (i = 0; i < c->argc; i++) {
     args[i] = eval_core(m, env, c->args[i]);
     if (args[i] == NULL)
@@ -1611,8 +1562,6 @@ static const Value *eval_inner(Machine *m, const Env *env, const Core *c) {
     return val_nat(m, c->nat);
   case CORE_WORD:
     return val_word(m, c->nat, c->word);
-  case CORE_TRAP:
-    return val_trap(m);
   case CORE_UNIV:
     return val_univ(m, c->nat);
   case CORE_LAM:
@@ -1681,8 +1630,6 @@ static int conv_loop(Machine *m, uint32_t level, const Value *a, const Value *b)
     case VAL_UNIV:
     case VAL_VAR:
       return a->nat == b->nat;
-    case VAL_TRAP:
-      return 1;
     case VAL_LAM:
       return 0;
     case VAL_PI:
@@ -1817,8 +1764,6 @@ static const Core *quote_inner(Machine *m, uint32_t level, const Value *v) {
     return core_leaf(m, CORE_NAT, v->nat);
   case VAL_WORD:
     return core_word(m, v);
-  case VAL_TRAP:
-    return core_leaf(m, CORE_TRAP, 0);
   case VAL_UNIV:
     return core_leaf(m, CORE_UNIV, v->nat);
   case VAL_VAR:
@@ -1971,7 +1916,6 @@ static void print_binder(Printer *p, const Value *v) {
     break;
   case VAL_NAT:
   case VAL_WORD:
-  case VAL_TRAP:
   case VAL_UNIV:
   case VAL_OP:
   case VAL_VAR:
@@ -2000,9 +1944,6 @@ static void print_other(Printer *p, const Value *v, int atom) {
   case VAL_WORD:
     word_text(v->nat, v->word, num, sizeof num);
     put(p, num);
-    return;
-  case VAL_TRAP:
-    put(p, "trap");
     return;
   case VAL_VAR:
     put(p, var_name(p, v->nat));
@@ -2037,7 +1978,6 @@ static void print_other(Printer *p, const Value *v, int atom) {
     break;
   case VAL_NAT:
   case VAL_WORD:
-  case VAL_TRAP:
   case VAL_VAR:
   case VAL_OP:
   case VAL_STUCK:

@@ -7,12 +7,12 @@
    run of words. A target sets its own word width in memory (Wasm: 8 bytes,
    EVM: 32 bytes) and resets its bump allocator at each call.
 
-   Traps are lazy (the H3 ruling, see the kit README): no expression traps.
-   The lowering gives each value a word and a trap flag (0 or 1). ADD and MUL
-   wrap; ADD_CARRY and MUL_CARRY give the flag of an overflow. A heap block
-   is word 0 = the tag, then for field K the word at 1 + 2K and its flag at
-   2 + 2K. Only an entry result is a strict position at run time: when its
-   flag is 1, the entry runs TRAP. */
+   No statement and no expression traps (rule R1: the checker refuses each
+   open trap obligation). A lowered value is one word. ADD and MUL wrap;
+   ADD_CARRY and MUL_CARRY give 1 on an overflow (the fit tests). A heap
+   block is word 0 = the tag, then the word of field K at 1 + K. A word
+   value (U256 or Addr, S3 U6a) is the address of a block of four words
+   with no tag word: word K is limb K, limb 0 the least significant. */
 #ifndef LANG_IR_H
 #define LANG_IR_H
 
@@ -21,7 +21,9 @@
 
 typedef enum {
   IR_SCALAR_NAT,
-  IR_SCALAR_FLAG
+  IR_SCALAR_FLAG,
+  IR_SCALAR_U256, /* S3 U6a part c: a word is the pointer to its block; a word */
+  IR_SCALAR_ADDR  /* parameter is four i64 limbs in Wasm (Q-S3-14) */
 } IrScalar;
 
 typedef enum {
@@ -32,14 +34,16 @@ typedef enum {
   IR_OP_LE,        /* 1 when left <= right, else 0 */
   IR_OP_ADD_CARRY, /* 1 when the sum is larger than 2^64 - 1, else 0 */
   IR_OP_MUL_CARRY, /* 1 when the product is larger than 2^64 - 1, else 0 */
-  IR_OP_OR         /* bitwise or (the lowering gives it flags only) */
+  IR_OP_MUL_HIGH   /* the high 64 bits of the 128-bit product (S3 U6b) */
 } IrOp;
 
 typedef enum {
   IR_EXPR_CONST,  /* value */
   IR_EXPR_LOCAL,  /* local */
   IR_EXPR_BINARY, /* op left right */
-  IR_EXPR_LOAD    /* word number field of the block at address left */
+  IR_EXPR_LOAD,   /* word number field of the block at address left */
+  IR_EXPR_CELLS   /* the count of the heap words in use, divided by 3: the heap
+                     holds no more blocks of 3 words (the fuel of a list walk) */
 } IrExprKind;
 
 typedef struct IrExpr IrExpr;
@@ -64,11 +68,10 @@ typedef enum {
   IR_STMT_SET,    /* local := expr */
   IR_STMT_ALLOC,  /* local := address of a new block; word k := fields[k] */
   IR_STMT_IF,     /* expr != 0: body, else: otherwise */
-  IR_STMT_SWITCH, /* run arms[expr]; a value outside 0 to arm_count - 1 traps */
+  IR_STMT_SWITCH, /* run arms[expr]; a value above arm_count - 1 runs the last arm */
   IR_STMT_REPEAT, /* counter := expr, then run body counter times */
   IR_STMT_WHILE,  /* counter := expr; run body while counter > 0 and local != 0,
                      counter decreasing by 1 at each run; body sets local */
-  IR_STMT_TRAP,   /* stop the call: Wasm unreachable, EVM REVERT */
   IR_STMT_RETURN  /* return expr */
 } IrStmtKind;
 
@@ -85,7 +88,7 @@ struct IrStmt {
   size_t arm_count;
 };
 
-/* One exported entry. The body block ends in RETURN or TRAP on each path. */
+/* One exported entry. The body block ends in RETURN on each path. */
 typedef struct {
   const char *name;
   const IrScalar *params;
@@ -93,6 +96,7 @@ typedef struct {
   IrScalar result;
   uint32_t local_count; /* includes the parameters */
   IrBlock body;
+  uint64_t heap_bytes; /* an upper bound of the heap bytes of one call (src/bound.c) */
 } IrFunc;
 
 typedef struct {

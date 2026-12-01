@@ -84,8 +84,8 @@ build/langc build PROG -o OUT [--runtime]
 
 - `check` prints `ok`, or refuses the program.
 - `eval` prints the normal form of `NAME`. Each argument is a decimal
-  number. When an entry traps, `eval` prints `trap` on stdout and an
-  `EVAL_OVERFLOW` line on stderr, and the exit status is 0.
+  number. `eval` checks the program first, so an open trap obligation
+  refuses with `REFUSE_TRAP`. `eval` has no `trap` result (rule R1).
 - `ir` prints the first-order IR. It has one `func` for each entry.
 - `abi` prints the name of each entry, one for each line.
 - `build` writes the Wasm module to `OUT`. On this target, `--runtime`
@@ -98,18 +98,31 @@ usage or IO error. A diagnostic on stderr has the form
 ## Entries
 
 An entry is a top-level program definition whose declared type is `Nat`,
-`Flag`, or a first-order function from `Nat` and `Flag` arguments to a
-`Nat` or `Flag` result. `build` exports each entry by its name. Each
-parameter and the result is an `i64`. Other definitions are not exported.
+`Flag`, `U256` or `Addr`, or a first-order function from arguments of
+these types to a result of these types. `build` exports each entry by
+its name. The module exports its memory as `memory`, or `$memory` if an
+entry is named `memory`. A `Nat` or `Flag` parameter is an `i64`. A
+`U256` or `Addr` parameter is four `i64` parameters, limb 0 first. Other
+definitions are not exported.
 
-`Nat` is an unsigned 64-bit integer. `natAdd` and `natMul` trap on an
-overflow past 2^64 - 1. `natSub` stops at 0. `Flag` is 0 or 1.
+Each entry has two `i64` results: the status and the value. Status 0 is
+`ok`, and the value is the result. For a `U256` or `Addr` result, the
+value is a pointer to the word in the exported memory, good until the
+next call. Status 1 is `refused`, and the value is the 1-based position of
+the first bad argument (a `Flag` larger than 1 or an `Addr` larger than
+2^160 - 1).
+Status 2 stays free for `Underfunded` (slice S4).
+
+`Nat` is an unsigned 64-bit integer. `natAdd` and `natMul` have a
+no-overflow obligation (2^64 - 1): the checker discharges it or refuses
+the program with `REFUSE_TRAP` (rule R1). `natSub` stops at 0. `Flag` is
+0 or 1.
 
 ## Compilation
 
 Compilation is partial evaluation. The compiler normalizes the body of
 each entry with the parameters as free variables. Types and universes erase.
-Proof contents erase, while their trap flags remain. A lambda stays only as the direct function argument of
+Proof contents erase, and no trap flag remains. A lambda stays only as the direct function argument of
 `fold`, `unfold`, `map`, `bind`, `filter`, `either` or `option`. The
 lowering puts its body into a loop or a branch. The lowering refuses two
 programs with a HOST-LIMIT code (see `docs/CAPABILITY.md`):
@@ -117,39 +130,41 @@ programs with a HOST-LIMIT code (see `docs/CAPABILITY.md`):
 - `REFUSE_RUNTIME_CLOSURE`: a function value must exist at run time.
 - `REFUSE_RUNTIME_TREE`: a fold walks a tree that exists only at run time.
 
-## Lazy traps
+## No traps (rule R1)
 
-A trap is lazy. It stops a computation only when the computation needs
-the value. `langc eval` and the Wasm module agree on this rule. The
-lowering gives each value a word and a trap flag. A heap field keeps its
-word and its flag. The entry result is the only strict point: when its
-flag is set, the entry executes `unreachable`.
+A program that can trap does not compile. The checker discharges the
+obligation of each operation that can trap (for example the overflow of
+`natAdd` and `natMul`), or it refuses the program with `REFUSE_TRAP` and
+a fix hint. `langc eval` computes only the selected arm of `flagIf`, and
+it has no `trap` result. The lowering gives each value one word, with no
+trap flag, and a heap field keeps one word. The Wasm module has no trap
+opcode: the gate scans the code section of each module (`langc scan`).
 
 The lowering lowers a value one time in a block. The blocks in that
 block use the same result, but the two arms of a branch do not share
 results.
 
-Strict traps are not correct here. Normalization at compile time drops
-terms that are not read, for example `first (pair a b)` gives `a`. The
-evaluator also computes both arms of `flagIf`. A strict trap would fire
-in a term that the program does not use.
-
-Decision record: the kit builder (Claude) made this decision. The
-repository owner has not ruled on it.
+Decision record: the repository owner ruled rule R1 and the S3 lowering
+(`docs/PLAN.md` sections 1 and 10).
 
 ## Wasm layout
 
-- The module has one memory with a maximum of 16384 pages (1 GiB) and
-  one mutable `i64` global, the heap pointer.
+- The module has one fixed memory (its minimum is its maximum) and one
+  mutable `i64` global, the heap pointer. It has no
+  `memory.grow`.
 - Function 0 is the internal allocator `alloc (bytes : i32) -> i64`. It
-  increases the heap pointer. When a block does not fit, it calls
-  `memory.grow`. When the memory cannot grow past 1 GiB, it traps.
+  increases the heap pointer. The allocation bound pass gives each entry
+  a constant heap bound, and the memory holds it (Q-S3-8 (a)). An entry
+  with no constant bound refuses with `REFUSE_LOWER`.
 - Function 1 + K is entry K. Each entry first sets the heap pointer to 0,
   so each call starts with an empty heap.
-- An entry traps when a `Flag` argument is larger than 1.
-- A word is 8 bytes. A heap block holds the tag in word 0, the word of
-  field K in word 1 + 2K and the trap flag of field K in word 2 + 2K.
-- A tag switch is nested blocks and `br_table`. A tag out of range traps.
+- The entry decodes each argument first. A `Flag` argument larger than 1
+  gives status 1 and its position (Q-S3-13).
+- A word is 8 bytes. A heap block holds the tag in word 0 and field K in
+  word 1 + K.
+- A tag switch is nested blocks and `br_table`. The default label is the
+  last arm, so no tag value traps. Each function body ends with `return`,
+  with no filler.
 
 ## Domain slot
 
@@ -165,19 +180,24 @@ how to replace the sample domain.
 |---|---|
 | `examples: 10 checked, 0 failed` | `langc check` accepts each `examples/*.lang` file |
 | `parse refusals: 9 checked` | each `test/parse` file fails with the code in `test/parse/expect.txt`; one file has 1100 nested parentheses |
-| `check refusals: 19 checked` | each `test/check` mutant fails with the code in `test/check/expect.txt`; the `TYPE_REFL` message shows both normal forms |
-| `evals: 32 checked` | `langc eval` gives each result in `test/eval/expect.txt` |
+| `check refusals: 61 checked` | each `test/check` mutant fails with the code in `test/check/expect.txt`; the `TYPE_REFL` message shows both normal forms |
+| `evals: 41 checked` | `langc eval` gives each result in `test/eval/expect.txt` |
+| `obligations: 9 files checked` | each file of the obligation rows gives the obligations that the gate expects (S2) |
+| `restrict: 10 checked` | `langc check` accepts each restrict-lang copy in `test/restrict` |
+| `restrict evals: 75 checked` | `langc eval` gives each result in `test/restrict/expect.txt` |
 | `ir: 10 lowered` | `langc ir` lowers each example, with one `func` for each `abi` line |
-| `wasm: 13 modules valid` | `langc build` writes a module for each example and for `test/ir/spine.lang`, `test/ir/lazy.lang` and `test/ir/proof-trap.lang`; `wasm-validate` and `wasm-objdump -x` accept it |
-| `differential: 813 cases, 0 mismatches` | node runs each entry on the grid of `test/grid.awk`; each result is equal to the `langc eval` result, and a trap is equal to a trap |
+| `wasm: 14 modules valid` | `langc build` writes a module for each example and for `test/ir/spine.lang`, `test/ir/lazy.lang`, `test/ir/proof-trap.lang` and `test/ir/words.lang`; `wasm-validate` and `wasm-objdump -x` accept it |
+| `differential: 1651 cases, 0 mismatches` | node runs each entry on the grid of `test/grid.awk`; each result is equal to the `langc eval` result |
+| `scan: 14 modules compared, 0 trap sites` | `langc scan` finds no trap opcode in the code section of each module (`test/scan/expect.txt`) |
+| `decode: 13 rows checked` | node calls entries with a bad argument; each call gives status 1 and the position of the argument (Q-S3-13) |
+| `words: 33 rows checked` | node calls the word entries of `test/ir/words.lang` and reads each `U256` or `Addr` result from `memory` (Q-S3-14) |
 | `gate: 0 failures` | the sum of all failures |
 
 The gate also checks the usage and IO exit codes, five `eval` refusals,
 `test/ir/closure.lang` (`REFUSE_RUNTIME_CLOSURE`), `test/ir/tree.lang`
-(`REFUSE_RUNTIME_TREE`), the 13 cases of `test/ir/spine.lang`,
-`pick 2 4 9` = `trap` on Wasm, and the absence of em-dashes and en-dashes
-in the kit. `perl bin/doc-check.pl hosts/tcc-wasm` must report 0
-problems.
+(`REFUSE_RUNTIME_TREE`), the 13 cases of `test/ir/spine.lang` and the
+absence of em-dashes and en-dashes in the kit.
+`perl bin/doc-check.pl hosts/tcc-wasm` must report 0 problems.
 
 ## Known limits
 

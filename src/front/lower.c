@@ -3,30 +3,27 @@
 
    Each entry is evaluated on variables for its parameters. The normal form
    is the residual program, and this file writes it as IR statements. Each
-   value becomes an Operand: a word and a trap flag (see src/ir.h). An
-   eliminator on a heap value loads the tag and the fields of the block,
-   behind a guard on the trap flag. A fold over a list or a linear family
-   walks the spine into a reversed chain, then folds the chain from its last
-   node. The chain is a list: a block [1, word, flag, rest, 0]. */
+   value becomes an Operand: one word (see src/ir.h). An eliminator on a
+   heap value loads the tag and the fields of the block. A fold over a list
+   or a linear family walks the spine into a reversed chain, then folds the
+   chain from its last node. A chain cell is a block [1, word, rest]. */
 #include "front/lower.h"
 
 #include <string.h>
 
+#include "bound.h"
 #include "front/check.h"
 
 #define IR_PRINT_DEPTH_MAX 4000u
 
-/* A value at run time: its word and its trap flag. Each part is a constant
-   or a local. */
+/* A value at run time: its word, a constant or a local. */
 typedef struct {
   const IrExpr *w;
-  const IrExpr *f;
 } Operand;
 
-/* The two locals of a result. */
+/* The local of a result. */
 typedef struct {
   uint32_t w;
-  uint32_t f;
 } Slot;
 
 typedef struct Buf Buf;
@@ -88,6 +85,13 @@ static const IrExpr *ex_local(Low *l, uint32_t local) {
   return e;
 }
 
+/* The fuel of a walk over a heap spine. Each block of a spine has 3 words, so
+   the count of the blocks of 3 words that the heap can hold is sufficient.
+   The allocation bound pass (src/bound.c) gives this count a constant bound. */
+static const IrExpr *ex_cells(Low *l) {
+  return expr_alloc(l, IR_EXPR_CELLS);
+}
+
 static const IrExpr *ex_bin(Low *l, IrOp op, const IrExpr *a, const IrExpr *b) {
   IrExpr *e = a == NULL || b == NULL ? NULL : expr_alloc(l, IR_EXPR_BINARY);
   if (e == NULL)
@@ -112,31 +116,15 @@ static int is_const(const IrExpr *e, uint64_t value) {
   return e != NULL && e->kind == IR_EXPR_CONST && e->value == value;
 }
 
-/* The or of two flags. A constant flag folds away. */
-static const IrExpr *ex_or(Low *l, const IrExpr *a, const IrExpr *b) {
-  if (a == NULL || b == NULL)
-    return NULL;
-  if (is_const(a, 0) || is_const(b, 1))
-    return b;
-  if (is_const(b, 0) || is_const(a, 1))
-    return a;
-  return ex_bin(l, IR_OP_OR, a, b);
-}
-
-static Operand operand(const IrExpr *w, const IrExpr *f) {
+static Operand operand(const IrExpr *w) {
   Operand o;
   o.w = w;
-  o.f = f;
   return o;
 }
 
-static int give(Low *l, Operand *out, uint64_t w, uint64_t f) {
-  *out = operand(ex_const(l, w), ex_const(l, f));
-  return out->w != NULL && out->f != NULL;
-}
-
-static Operand trap_value(Low *l) {
-  return operand(ex_const(l, 0), ex_const(l, 1));
+static int give(Low *l, Operand *out, uint64_t w) {
+  *out = operand(ex_const(l, w));
+  return out->w != NULL;
 }
 
 static uint32_t local_new(Low *l) {
@@ -146,12 +134,11 @@ static uint32_t local_new(Low *l) {
 static Slot slot_new(Low *l) {
   Slot s;
   s.w = local_new(l);
-  s.f = local_new(l);
   return s;
 }
 
 static Operand slot_get(Low *l, Slot s) {
-  return operand(ex_local(l, s.w), ex_local(l, s.f));
+  return operand(ex_local(l, s.w));
 }
 
 /* A new block, placed in PARENT (NULL for the body of an entry). */
@@ -280,17 +267,11 @@ static int set(Low *l, Buf *b, uint32_t local, const IrExpr *e) {
   return emit(l, b, s);
 }
 
-/* DST := SRC. A flag that reads the word local of DST goes through a
-   temporary, so a loop-carried update stays correct. */
+/* DST := SRC. */
 static int store(Low *l, Buf *b, Slot dst, Operand src) {
-  uint32_t t;
-  if (src.w == NULL || src.f == NULL)
+  if (src.w == NULL)
     return 0;
-  if (src.f->kind == IR_EXPR_LOCAL && src.f->local == dst.w) {
-    t = local_new(l);
-    return set(l, b, t, src.f) && set(l, b, dst.w, src.w) && set(l, b, dst.f, ex_local(l, t));
-  }
-  return set(l, b, dst.w, src.w) && set(l, b, dst.f, src.f);
+  return set(l, b, dst.w, src.w);
 }
 
 /* E as a constant or a local. */
@@ -302,10 +283,9 @@ static const IrExpr *atom(Low *l, Buf *b, const IrExpr *e) {
   return set(l, b, t, e) ? ex_local(l, t) : NULL;
 }
 
-static int atoms(Low *l, Buf *b, const IrExpr *w, const IrExpr *f, Operand *out) {
+static int atom_to(Low *l, Buf *b, const IrExpr *w, Operand *out) {
   out->w = atom(l, b, w);
-  out->f = atom(l, b, f);
-  return out->w != NULL && out->f != NULL;
+  return out->w != NULL;
 }
 
 static int st_if(Low *l, Buf *b, const IrExpr *c, const Buf *yes, const Buf *no) {
@@ -324,12 +304,6 @@ static int if_flag(Low *l, Buf *b, const IrExpr *f, const Buf *yes, const Buf *n
   if (is_const(f, 0) || is_const(f, 1))
     return splice(l, b, is_const(f, 1) ? yes : no);
   return st_if(l, b, f, yes, no);
-}
-
-/* Runs IN when the trap flag F is 0. When F is 1, RES gets the trap. */
-static int guard(Low *l, Buf *b, const IrExpr *f, Slot res, const Buf *in) {
-  Buf trap = buf_under(b);
-  return store(l, &trap, res, trap_value(l)) && if_flag(l, b, f, &trap, in);
 }
 
 static int st_switch(Low *l, Buf *b, const IrExpr *e, const IrBlock *arms, size_t n) {
@@ -362,31 +336,29 @@ static int st_while(Low *l, Buf *b, const IrExpr *count, uint32_t local, const B
   return emit(l, b, s);
 }
 
-/* A new block [TAG, the word and the flag of each of the N operands]. */
+/* A new block [TAG, the word of each of the N operands]. */
 static int block_ops(Low *l, Buf *b, uint64_t tag, const Operand *ops, uint32_t n, Operand *out) {
-  const IrExpr **fields = arena_alloc(l->m->arena, (2u * (size_t)n + 1u) * sizeof *fields);
+  const IrExpr **fields = arena_alloc(l->m->arena, ((size_t)n + 1u) * sizeof *fields);
   IrStmt *s = stmt_new(l, IR_STMT_ALLOC);
   uint32_t i;
   if (fields == NULL || s == NULL)
     return fields == NULL ? oom(l) : 0;
   fields[0] = ex_const(l, tag);
-  for (i = 0; i < n; i++) {
-    fields[1u + 2u * i] = ops[i].w;
-    fields[2u + 2u * i] = ops[i].f;
-  }
+  for (i = 0; i < n; i++)
+    fields[1u + i] = ops[i].w;
   s->local = local_new(l);
   s->fields = fields;
-  s->field_count = 2u * (size_t)n + 1u;
-  *out = operand(ex_local(l, s->local), ex_const(l, 0));
+  s->field_count = (size_t)n + 1u;
+  *out = operand(ex_local(l, s->local));
   return fields[0] != NULL && emit(l, b, s);
 }
 
 /* The operand of field K of the block at ADDR. */
 static Operand field_op(Low *l, const IrExpr *addr, uint32_t k) {
-  return operand(ex_load(l, addr, 1u + 2u * k), ex_load(l, addr, 2u + 2u * k));
+  return operand(ex_load(l, addr, 1u + k));
 }
 
-/* Field K of the block at ADDR, copied into two new locals. */
+/* Field K of the block at ADDR, copied into a new local. */
 static int field_at(Low *l, Buf *b, const IrExpr *addr, uint32_t k, Operand *out) {
   Slot s = slot_new(l);
   *out = slot_get(l, s);
@@ -408,7 +380,7 @@ static int levels_grow(Low *l) {
 
 /* A new variable that stands for the operand O. Levels never repeat. */
 static const Value *fresh(Low *l, Operand o) {
-  if (o.w == NULL || o.f == NULL || (l->level_count == l->level_cap && !levels_grow(l)))
+  if (o.w == NULL || (l->level_count == l->level_cap && !levels_grow(l)))
     return NULL;
   l->levels[l->level_count] = o;
   return val_var(l->m, l->level_count++);
@@ -430,8 +402,8 @@ static const char *op_word(IrOp op) {
     return "add_carry";
   case IR_OP_MUL_CARRY:
     return "mul_carry";
-  case IR_OP_OR:
-    return "or";
+  case IR_OP_MUL_HIGH:
+    return "mul_high";
   }
   return "?";
 }
@@ -459,6 +431,9 @@ static void expr_print(const IrExpr *e, FILE *out, unsigned depth) {
     fputs("load(", out);
     expr_print(e->left, out, depth + 1u);
     fprintf(out, ", %u)", (unsigned)e->field);
+    return;
+  case IR_EXPR_CELLS:
+    fputs("cells", out);
     return;
   }
 }
@@ -526,9 +501,6 @@ static void stmt_print(const IrStmt *s, FILE *out, unsigned depth) {
     block_print(&s->body, out, depth + 1u);
     close_print(out, depth);
     return;
-  case IR_STMT_TRAP:
-    fputs("trap\n", out);
-    return;
   case IR_STMT_RETURN:
     fputs("return ", out);
     expr_print(s->expr, out, 0);
@@ -553,8 +525,27 @@ static const char *scalar_word(IrScalar s) {
     return "nat";
   case IR_SCALAR_FLAG:
     return "flag";
+  case IR_SCALAR_U256:
+    return "u256";
+  case IR_SCALAR_ADDR:
+    return "addr";
   }
   return "?";
+}
+
+/* S3 U6a part c: the IR scalar of an entry kind. */
+static IrScalar scalar_of(EntryKind kind) {
+  switch (kind) {
+  case ENTRY_NAT:
+    return IR_SCALAR_NAT;
+  case ENTRY_FLAG:
+    return IR_SCALAR_FLAG;
+  case ENTRY_U256:
+    return IR_SCALAR_U256;
+  case ENTRY_ADDR:
+    return IR_SCALAR_ADDR;
+  }
+  return IR_SCALAR_NAT;
 }
 
 void ir_print(const IrProgram *prog, FILE *out) {
@@ -576,9 +567,9 @@ static int closure(Low *l) {
   return diag_fail(l->m->diag, "REFUSE_RUNTIME_CLOSURE", l->m->def, "a function value must exist at run time (HOST-LIMIT)");
 }
 
-/* bylaw-lang S1 U1: words have no Wasm lowering yet (Q-S1-8: four i64 limbs, a later unit). */
+/* bylaw-lang S1 U1, S3 U6a, U6b: words lower to four i64 limbs (Q-S1-8); these operations lower in S6 (Q-S3-15). */
 static int word_refused(Low *l) {
-  return diag_fail(l->m->diag, "REFUSE_WORD", l->m->def, "a U256 or Addr value must exist at run time; words have no Wasm lowering yet (HOST-LIMIT)");
+  return diag_fail(l->m->diag, "REFUSE_WORD", l->m->def, "a G1, hash, EC or zk operation has no Wasm lowering until S6 (HOST-LIMIT)");
 }
 
 /* bylaw-lang S1 U2: maps have no Wasm lowering yet (restrict-lang lowers them to EVM storage). */
@@ -663,9 +654,9 @@ static int lower_canon(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_ADDR:
   case OP_KMAP:
   case OP_ENTRY:
-    return give(l, out, 0, 0);
+    return give(l, out, 0);
   case OP_FLAG_YES:
-    return give(l, out, 1, 0);
+    return give(l, out, 1);
   case OP_PAIR:
   case OP_PACK:
     return ctor_full(l, b, v, 0, 2, 0, out);
@@ -714,11 +705,6 @@ static int lower_canon(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_NAT_MUL_OK:
   case OP_FLAG_IF:
   case OP_PROJ:
-    return closure(l);
-  case OP_G1_OF:
-  case OP_G1_X:
-  case OP_G1_Y:
-  case OP_G1_GEN:
   case OP_U256_ADD:
   case OP_U256_SUB:
   case OP_U256_LE:
@@ -727,6 +713,14 @@ static int lower_canon(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_TO_NAT:
   case OP_ADDR_EQ:
   case OP_ADDR_TO_U256:
+  case OP_U256_ADD_OK:
+  case OP_U256_MUL:
+  case OP_U256_MUL_OK:
+    return closure(l);
+  case OP_G1_OF:
+  case OP_G1_X:
+  case OP_G1_Y:
+  case OP_G1_GEN:
   case OP_HASH:
   case OP_EC_ADD:
   case OP_EC_MUL:
@@ -734,8 +728,6 @@ static int lower_canon(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_ZK_HP_AT:
   case OP_ZK_SIGN_AT:
   case OP_ZK_VERIFY_AT:
-  case OP_U256_ADD_OK:
-  case OP_U256_MUL_OK:
     return word_refused(l);
   case OP_KMAP_OF:
   case OP_KMAP_GET:
@@ -745,37 +737,228 @@ static int lower_canon(Low *l, Buf *b, const Value *v, Operand *out) {
   return internal(l, "an unknown operation");
 }
 
-/* A Nat operation. CARRY: OP can overflow, and the overflow sets the flag. */
-static int nat_bin(Low *l, Buf *b, const Value *v, IrOp op, int carry, Operand *out) {
+/* S3 U6a part b (design D1 and section 2): a word value (U256 or Addr) is
+   the address of a block of four IR words with no tag word; word K is limb
+   K, limb 0 the least significant. Only lower_stuck lowers a word operation
+   (H4): lower_canon gets a function value and gives closure(l). */
+
+/* A new word block [W0, W1, W2, W3]. */
+static int word_block(Low *l, Buf *b, const IrExpr *w0, const IrExpr *w1, const IrExpr *w2, const IrExpr *w3,
+                      Operand *out) {
+  const IrExpr **fields = arena_alloc(l->m->arena, 4u * sizeof *fields);
+  IrStmt *s = stmt_new(l, IR_STMT_ALLOC);
+  if (fields == NULL || s == NULL)
+    return fields == NULL ? oom(l) : 0;
+  fields[0] = w0;
+  fields[1] = w1;
+  fields[2] = w2;
+  fields[3] = w3;
+  s->local = local_new(l);
+  s->fields = fields;
+  s->field_count = 4u;
+  *out = operand(ex_local(l, s->local));
+  return w0 != NULL && w1 != NULL && w2 != NULL && w3 != NULL && emit(l, b, s);
+}
+
+/* A word literal (VAL_WORD): ALLOC of its four limbs as CONST. */
+static int word_lit(Low *l, Buf *b, const Value *v, Operand *out) {
+  const uint64_t *k = v->word->limb;
+  return word_block(l, b, ex_const(l, k[0]), ex_const(l, k[1]), ex_const(l, k[2]), ex_const(l, k[3]), out);
+}
+
+/* Limb K of the word at X; with NEG, NOT of it = SUB(2^64 - 1, x_K), which
+   does not truncate. */
+static const IrExpr *word_limb(Low *l, const IrExpr *x, uint32_t k, int neg) {
+  const IrExpr *w = ex_load(l, x, k);
+  return neg ? ex_bin(l, IR_OP_SUB, ex_const(l, UINT64_MAX), w) : w;
+}
+
+/* The carry chain of X + Y (Y negated with NEG) from the carry C0: S[K] =
+   ADD(t_K, c) with t_K = ADD(x_K, y_K); the last carry goes to *C. The two
+   carries of one limb are not 1 together, so their ADD is their OR. */
+static int word_chain(Low *l, Buf *b, const IrExpr *x, const IrExpr *y, int neg, uint64_t c0, Operand *s,
+                      Operand *c) {
+  uint32_t k;
+  if (!give(l, c, c0))
+    return 0;
+  for (k = 0; k < 4u; k++) {
+    Operand t;
+    const IrExpr *xk = ex_load(l, x, k);
+    const IrExpr *yk = word_limb(l, y, k, neg);
+    const IrExpr *carry;
+    if (!atom_to(l, b, ex_bin(l, IR_OP_ADD, xk, yk), &t) || !atom_to(l, b, ex_bin(l, IR_OP_ADD, t.w, c->w), &s[k]))
+      return 0;
+    carry = ex_bin(l, IR_OP_ADD, ex_bin(l, IR_OP_ADD_CARRY, xk, yk), ex_bin(l, IR_OP_ADD_CARRY, t.w, c->w));
+    if (!atom_to(l, b, carry, c))
+      return 0;
+  }
+  return 1;
+}
+
+/* The terms of limbs 1 to 3 of a word product (U6b design (b)): OP on limb
+   I of X and limb J of Y, with L = MUL (the low word) and H = MUL_HIGH (the
+   high word). Limb 1: H00, L01, L10. Limb 2: H01, H10, L02, L11, L20. Limb
+   3: H02, H11, H20, L03, L12, L21, L30. */
+typedef struct {
+  IrOp op;
+  uint32_t i;
+  uint32_t j;
+} LimbTerm;
+
+static const LimbTerm mul_terms[15] = {
+    {IR_OP_MUL_HIGH, 0, 0}, {IR_OP_MUL, 0, 1},      {IR_OP_MUL, 1, 0},      {IR_OP_MUL_HIGH, 0, 1},
+    {IR_OP_MUL_HIGH, 1, 0}, {IR_OP_MUL, 0, 2},      {IR_OP_MUL, 1, 1},      {IR_OP_MUL, 2, 0},
+    {IR_OP_MUL_HIGH, 0, 2}, {IR_OP_MUL_HIGH, 1, 1}, {IR_OP_MUL_HIGH, 2, 0}, {IR_OP_MUL, 0, 3},
+    {IR_OP_MUL, 1, 2},      {IR_OP_MUL, 2, 1},      {IR_OP_MUL, 3, 0}};
+
+/* A limb of a word product: *S gets the sum modulo 2^64 of *C (the carry
+   count of the limb below) and the N terms T; *C gets the count of its
+   carries (at most 7, so no ADD wraps). atom_to after each step keeps the
+   IR flat. */
+static int word_limb_sum(Low *l, Buf *b, const IrExpr *x, const IrExpr *y, const LimbTerm *t, uint32_t n, Operand *s,
+                         Operand *c) {
+  uint32_t k;
+  *s = *c;
+  if (!give(l, c, 0))
+    return 0;
+  for (k = 0; k < n; k++) {
+    Operand p;
+    Operand acc = *s;
+    if (!atom_to(l, b, ex_bin(l, t[k].op, ex_load(l, x, t[k].i), ex_load(l, y, t[k].j)), &p) ||
+        !atom_to(l, b, ex_bin(l, IR_OP_ADD, c->w, ex_bin(l, IR_OP_ADD_CARRY, acc.w, p.w)), c) ||
+        !atom_to(l, b, ex_bin(l, IR_OP_ADD, acc.w, p.w), s))
+      return 0;
+  }
+  return 1;
+}
+
+/* The product of the words at X and Y: S[0..3] get the product modulo
+   2^256. With OVER, *OVER is 0 if and only if the product is at most
+   2^256 - 1: the sum of the carry count of limb 3, MUL_CARRY of each pair
+   with i + j = 3, and MUL(LE(1, x_i), LE(1, y_j)) of each pair with
+   i + j >= 4 (each term that is not 0 is at least 2^256). The sum is at
+   most 17. */
+static int word_mul(Low *l, Buf *b, const IrExpr *x, const IrExpr *y, Operand *s, Operand *over) {
+  Operand c;
+  uint32_t i;
+  if (!give(l, &c, 0) || !atom_to(l, b, ex_bin(l, IR_OP_MUL, ex_load(l, x, 0), ex_load(l, y, 0)), &s[0]) ||
+      !word_limb_sum(l, b, x, y, mul_terms, 3u, &s[1], &c) ||
+      !word_limb_sum(l, b, x, y, mul_terms + 3, 5u, &s[2], &c) ||
+      !word_limb_sum(l, b, x, y, mul_terms + 8, 7u, &s[3], &c))
+    return 0;
+  if (over == NULL)
+    return 1;
+  *over = c;
+  for (i = 0; i < 4u; i++) {
+    uint32_t j;
+    for (j = 3u - i; j < 4u; j++) {
+      const IrExpr *xi = ex_load(l, x, i);
+      const IrExpr *yj = ex_load(l, y, j);
+      const IrExpr *term = i + j == 3u ? ex_bin(l, IR_OP_MUL_CARRY, xi, yj)
+                                       : ex_bin(l, IR_OP_MUL, ex_bin(l, IR_OP_LE, ex_const(l, 1), xi),
+                                                ex_bin(l, IR_OP_LE, ex_const(l, 1), yj));
+      if (!atom_to(l, b, ex_bin(l, IR_OP_ADD, over->w, term), over))
+        return 0;
+    }
+  }
+  return 1;
+}
+
+/* The word operations of rows U6a (design section 2) and U6b. */
+typedef enum {
+  WORD_OF_NAT,
+  WORD_TO_NAT,
+  WORD_ADDR_TO_U256,
+  WORD_ADD,
+  WORD_SUB,
+  WORD_ADD_OK,
+  WORD_LE,
+  WORD_EQ,
+  WORD_MUL,
+  WORD_MUL_OK
+} WordOp;
+
+/* EQ of limb K of X and limb K of Y. */
+static const IrExpr *word_eq_at(Low *l, const IrExpr *x, const IrExpr *y, uint32_t k) {
+  return ex_bin(l, IR_OP_EQ, ex_load(l, x, k), ex_load(l, y, k));
+}
+
+/* The word operation OP on the arguments of V. u256Sub gives ALLOC
+   [MUL(s_K, k)] with k = the last carry of a + NOT b + 1: 0 when a < b (H1:
+   u256_sub truncates at 0, as natSub). u256Le is the last carry of
+   b + NOT a + 1. addrToU256 gives the same pointer (D1, D4). */
+static int word_op(Low *l, Buf *b, const Value *v, WordOp op, Operand *out) {
   Operand x;
   Operand y;
-  const IrExpr *f;
+  Operand s[4];
+  Operand c;
+  if (!lower(l, b, v->args[0], &x))
+    return 0;
+  switch (op) {
+  case WORD_OF_NAT:
+    return word_block(l, b, x.w, ex_const(l, 0), ex_const(l, 0), ex_const(l, 0), out);
+  case WORD_TO_NAT:
+    return atom_to(l, b, ex_load(l, x.w, 0), out);
+  case WORD_ADDR_TO_U256:
+    *out = x;
+    return 1;
+  case WORD_ADD:
+    return lower(l, b, v->args[1], &y) && word_chain(l, b, x.w, y.w, 0, 0, s, &c) &&
+           word_block(l, b, s[0].w, s[1].w, s[2].w, s[3].w, out);
+  case WORD_SUB:
+    return lower(l, b, v->args[1], &y) && word_chain(l, b, x.w, y.w, 1, 1, s, &c) &&
+           word_block(l, b, ex_bin(l, IR_OP_MUL, s[0].w, c.w), ex_bin(l, IR_OP_MUL, s[1].w, c.w),
+                      ex_bin(l, IR_OP_MUL, s[2].w, c.w), ex_bin(l, IR_OP_MUL, s[3].w, c.w), out);
+  case WORD_ADD_OK:
+    return lower(l, b, v->args[1], &y) && word_chain(l, b, x.w, y.w, 0, 0, s, &c) &&
+           atom_to(l, b, ex_bin(l, IR_OP_EQ, c.w, ex_const(l, 0)), out);
+  case WORD_LE:
+    return lower(l, b, v->args[1], &y) && word_chain(l, b, y.w, x.w, 1, 1, s, out);
+  case WORD_EQ:
+    return lower(l, b, v->args[1], &y) &&
+           atom_to(l, b,
+                   ex_bin(l, IR_OP_EQ,
+                          ex_bin(l, IR_OP_ADD, ex_bin(l, IR_OP_ADD, word_eq_at(l, x.w, y.w, 0), word_eq_at(l, x.w, y.w, 1)),
+                                 ex_bin(l, IR_OP_ADD, word_eq_at(l, x.w, y.w, 2), word_eq_at(l, x.w, y.w, 3))),
+                          ex_const(l, 4)),
+                   out);
+  case WORD_MUL:
+    return lower(l, b, v->args[1], &y) && word_mul(l, b, x.w, y.w, s, NULL) &&
+           word_block(l, b, s[0].w, s[1].w, s[2].w, s[3].w, out);
+  case WORD_MUL_OK:
+    return lower(l, b, v->args[1], &y) && word_mul(l, b, x.w, y.w, s, &c) &&
+           atom_to(l, b, ex_bin(l, IR_OP_EQ, c.w, ex_const(l, 0)), out);
+  }
+  return internal(l, "an unknown word operation");
+}
+
+/* A Nat operation. ADD and MUL wrap: the checker proved the fit (rule R1). */
+static int nat_bin(Low *l, Buf *b, const Value *v, IrOp op, Operand *out) {
+  Operand x;
+  Operand y;
   if (!lower(l, b, v->args[0], &x) || !lower(l, b, v->args[1], &y))
     return 0;
-  f = ex_or(l, x.f, y.f);
-  if (carry)
-    f = ex_or(l, f, ex_bin(l, op == IR_OP_ADD ? IR_OP_ADD_CARRY : IR_OP_MUL_CARRY, x.w, y.w));
-  return atoms(l, b, ex_bin(l, op, x.w, y.w), f, out);
+  return atom_to(l, b, ex_bin(l, op, x.w, y.w), out);
 }
 
 /* natAddOk and natMulOk (S2 U1a): 1 when CARRY (ADD_CARRY or MUL_CARRY) is
    0. No new IR op: the Wasm form is the carry test of src/wasm.c, then
-   i64.eq 0. The test never traps: the flag is the or of the argument flags. */
+   i64.eq 0. */
 static int nat_fit(Low *l, Buf *b, const Value *v, IrOp carry, Operand *out) {
   Operand x;
   Operand y;
   if (!lower(l, b, v->args[0], &x) || !lower(l, b, v->args[1], &y))
     return 0;
-  return atoms(l, b, ex_bin(l, IR_OP_EQ, ex_bin(l, carry, x.w, y.w), ex_const(l, 0)), ex_or(l, x.f, y.f), out);
+  return atom_to(l, b, ex_bin(l, IR_OP_EQ, ex_bin(l, carry, x.w, y.w), ex_const(l, 0)), out);
 }
 
-/* Field K of the block X, behind the guard on the flag of X. */
+/* Field K of the block X. */
 static int field_of(Low *l, Buf *b, const Value *xv, uint32_t k, Operand *out) {
   Operand x;
   Slot res = slot_new(l);
   Buf in = buf_under(b);
   *out = slot_get(l, res);
-  return lower(l, b, xv, &x) && store(l, &in, res, field_op(l, x.w, k)) && guard(l, b, x.f, res, &in);
+  return lower(l, b, xv, &x) && store(l, &in, res, field_op(l, x.w, k)) && splice(l, b, &in);
 }
 
 static int flag_if(Low *l, Buf *b, const Value *v, Operand *out) {
@@ -786,7 +969,7 @@ static int flag_if(Low *l, Buf *b, const Value *v, Operand *out) {
   Buf in = buf_under(b);
   *out = slot_get(l, res);
   return lower(l, b, v->args[0], &c) && lower_into(l, &yes, v->args[1], res) && lower_into(l, &no, v->args[2], res) &&
-         if_flag(l, &in, c.w, &yes, &no) && guard(l, b, c.f, res, &in);
+         if_flag(l, &in, c.w, &yes, &no) && splice(l, b, &in);
 }
 
 /* SWITCH on the tag of X, N arms. Arm I applies CASES[I] to the FIELDS[I]
@@ -817,7 +1000,7 @@ static int cases_of(Low *l, Buf *b, const Value *xv, const Value *const *cases, 
       return 0;
     arms[i] = block_of(&arm);
   }
-  return st_switch(l, &in, ex_load(l, x.w, 0), arms, n) && guard(l, b, x.f, res, &in);
+  return st_switch(l, &in, ex_load(l, x.w, 0), arms, n) && splice(l, b, &in);
 }
 
 static int two_cases(Low *l, Buf *b, const Value *v, uint32_t none_fields, Operand *out) {
@@ -827,21 +1010,17 @@ static int two_cases(Low *l, Buf *b, const Value *v, uint32_t none_fields, Opera
   return cases_of(l, b, v->args[2], v->args, fields, 2, out);
 }
 
-/* The fuel of a walk over a heap spine. */
-#define SPINE_FUEL ((uint64_t)1 << 63)
-
 /* A constructor without a recursive field. */
 #define NO_REC UINT32_MAX
 
 /* The recursive field of each list tag: nil has none, cons has the tail. */
 static const uint32_t LIST_REC[2] = {NO_REC, 1u};
 
-/* The locals of a walk: the reversed chain, its length, the trap flag of
-   the end, the node where the walk stopped, and the WHILE condition. */
+/* The locals of a walk: the reversed chain, its length, the node where the
+   walk stopped, and the WHILE condition. */
 typedef struct {
   uint32_t rev;
   uint32_t count;
-  uint32_t end;
   uint32_t cur;
   uint32_t cont;
 } Walk;
@@ -850,36 +1029,32 @@ static Walk walk_new(Low *l) {
   Walk w;
   w.rev = local_new(l);
   w.count = local_new(l);
-  w.end = local_new(l);
   w.cur = local_new(l);
   w.cont = local_new(l);
   return w;
 }
 
-/* REV := a new chain cell [1, the word and the flag of OP, REV, 0], and
-   COUNT increases by 1. */
+/* REV := a new chain cell [1, the word of OP, REV], and COUNT increases by
+   1. */
 static int chain_push(Low *l, Buf *b, const Walk *w, Operand op) {
   Operand ops[2];
   Operand c;
   ops[0] = op;
-  ops[1] = operand(ex_local(l, w->rev), ex_const(l, 0));
+  ops[1] = operand(ex_local(l, w->rev));
   return block_ops(l, b, 1, ops, 2u, &c) && set(l, b, w->rev, c.w) &&
          set(l, b, w->count, ex_bin(l, IR_OP_ADD, ex_local(l, w->count), ex_const(l, 1)));
 }
 
 /* A walk step at a node whose recursive field is K: push the node, then go
-   to field K. A trapped field ends the walk. */
+   to field K. */
 static int walk_step(Low *l, Buf *b, const Walk *w, uint32_t k) {
   const IrExpr *cur = ex_local(l, w->cur);
-  return chain_push(l, b, w, operand(cur, ex_const(l, 0))) && set(l, b, w->end, ex_load(l, cur, 2u + 2u * k)) &&
-         set(l, b, w->cur, ex_load(l, cur, 1u + 2u * k)) &&
-         set(l, b, w->cont, ex_bin(l, IR_OP_EQ, ex_local(l, w->end), ex_const(l, 0)));
+  return chain_push(l, b, w, operand(cur)) && set(l, b, w->cur, ex_load(l, cur, 1u + k));
 }
 
 /* The spine walk of X. A node with tag I has the recursive field REC[I] (or
    NO_REC). A node with a recursive field goes on the chain. The walk stops
-   at a node without one (CUR), or at a trapped field (END = 1). The cell of
-   the last node comes first. */
+   at a node without one (CUR). The cell of the last node comes first. */
 static int walk(Low *l, Buf *b, Operand x, const uint32_t *rec, uint32_t n, Walk *w) {
   IrBlock *arms = arena_alloc(l->m->arena, ((size_t)n + 1u) * sizeof *arms);
   Buf body = buf_under(b);
@@ -894,10 +1069,9 @@ static int walk(Low *l, Buf *b, Operand x, const uint32_t *rec, uint32_t n, Walk
       return 0;
     arms[i] = block_of(&arm);
   }
-  return set(l, b, w->rev, ex_const(l, 0)) && set(l, b, w->count, ex_const(l, 0)) && set(l, b, w->end, x.f) &&
-         set(l, b, w->cur, x.w) && set(l, b, w->cont, ex_bin(l, IR_OP_EQ, x.f, ex_const(l, 0))) &&
-         st_switch(l, &body, ex_load(l, ex_local(l, w->cur), 0), arms, n) &&
-         st_while(l, b, ex_const(l, SPINE_FUEL), w->cont, &body);
+  return set(l, b, w->rev, ex_const(l, 0)) && set(l, b, w->count, ex_const(l, 0)) && set(l, b, w->cur, x.w) &&
+         set(l, b, w->cont, ex_const(l, 1)) && st_switch(l, &body, ex_load(l, ex_local(l, w->cur), 0), arms, n) &&
+         st_while(l, b, ex_cells(l), w->cont, &body);
 }
 
 /* The start of a pass over the chain of W: NODE := word 1 of the cell. */
@@ -915,14 +1089,13 @@ static int chain_head(Low *l, Buf *body, const Walk *w, Operand *h) {
 
 /* The end of a pass: REV := the next cell, and REPEAT COUNT {BODY}. */
 static int chain_end(Low *l, Buf *b, const Walk *w, Buf *body) {
-  return set(l, body, w->rev, ex_load(l, ex_local(l, w->rev), 3)) && st_repeat(l, b, ex_local(l, w->count), body);
+  return set(l, body, w->rev, ex_load(l, ex_local(l, w->rev), 2)) && st_repeat(l, b, ex_local(l, w->count), body);
 }
 
-/* OUT := a trap tail when the flag local END is 1, else nil. */
-static int tail_init(Low *l, Buf *b, uint32_t end, Slot out) {
+/* OUT := nil. */
+static int tail_init(Low *l, Buf *b, Slot out) {
   Operand nil;
-  Buf in = buf_under(b);
-  return block_ops(l, &in, 0, NULL, 0, &nil) && store(l, &in, out, nil) && guard(l, b, ex_local(l, end), out, &in);
+  return block_ops(l, b, 0, NULL, 0, &nil) && store(l, b, out, nil);
 }
 
 /* OUT := a new cons cell [1, H, OUT]. */
@@ -934,8 +1107,7 @@ static int prepend(Low *l, Buf *b, Operand h, Slot out) {
   return block_ops(l, b, 1, ops, 2u, &c) && store(l, b, out, c);
 }
 
-/* A right fold over a list. F takes the head, then the acc. A trap tail
-   gives a trap base acc. */
+/* A right fold over a list. F takes the head, then the acc. */
 static int fold_list(Low *l, Buf *b, const Value *v, Operand *out) {
   Operand x;
   Operand args[2];
@@ -946,11 +1118,11 @@ static int fold_list(Low *l, Buf *b, const Value *v, Operand *out) {
   *out = slot_get(l, acc);
   args[1] = slot_get(l, acc);
   return lower(l, b, v->args[2], &x) && walk(l, b, x, LIST_REC, 2u, &w) && lower_into(l, &in, v->args[1], acc) &&
-         guard(l, b, ex_local(l, w.end), acc, &in) && chain_head(l, &body, &w, &args[0]) &&
+         splice(l, b, &in) && chain_head(l, &body, &w, &args[0]) &&
          apply_into(l, &body, v->args[0], args, 2u, acc) && chain_end(l, b, &w, &body);
 }
 
-/* MAP on a list. A trap tail stays a trap tail. */
+/* MAP on a list. */
 static int list_map(Low *l, Buf *b, const Value *v, Operand *out) {
   Operand x;
   Operand h;
@@ -959,13 +1131,12 @@ static int list_map(Low *l, Buf *b, const Value *v, Operand *out) {
   Slot ys = slot_new(l);
   Buf body = buf_under(b);
   *out = slot_get(l, res);
-  return lower(l, b, v->args[1], &x) && walk(l, b, x, LIST_REC, 2u, &w) && tail_init(l, b, w.end, res) &&
+  return lower(l, b, v->args[1], &x) && walk(l, b, x, LIST_REC, 2u, &w) && tail_init(l, b, res) &&
          chain_head(l, &body, &w, &h) && apply_into(l, &body, v->args[0], &h, 1u, ys) &&
          prepend(l, &body, slot_get(l, ys), res) && chain_end(l, b, &w, &body);
 }
 
-/* BIND on a list. The pass starts at the last node, so a result of F with
-   a trap tail drops the items after it. */
+/* BIND on a list. The pass starts at the last node. */
 static int list_bind(Low *l, Buf *b, const Value *v, Operand *out) {
   Operand x;
   Operand h;
@@ -976,18 +1147,15 @@ static int list_bind(Low *l, Buf *b, const Value *v, Operand *out) {
   Slot rs = slot_new(l);
   Buf body = buf_under(b);
   Buf inner = buf_under(&body);
-  Buf none = buf_under(&body);
   *out = slot_get(l, res);
-  return lower(l, b, v->args[0], &x) && walk(l, b, x, LIST_REC, 2u, &w) && tail_init(l, b, w.end, res) &&
+  return lower(l, b, v->args[0], &x) && walk(l, b, x, LIST_REC, 2u, &w) && tail_init(l, b, res) &&
          chain_head(l, &body, &w, &h) && apply_into(l, &body, v->args[1], &h, 1u, rs) &&
-         walk(l, &body, slot_get(l, rs), LIST_REC, 2u, &u) && guard(l, &body, ex_local(l, u.end), res, &none) &&
+         walk(l, &body, slot_get(l, rs), LIST_REC, 2u, &u) &&
          chain_head(l, &inner, &u, &y) && prepend(l, &inner, y, res) && chain_end(l, &body, &u, &inner) &&
          chain_end(l, b, &w, &body);
 }
 
-/* FILTER on a list. The pass starts at the last node, so a trapped test
-   drops the items after it: the result is the items kept before the first
-   trapped test, then a trap tail. */
+/* FILTER on a list. The pass starts at the last node. */
 static int list_filter(Low *l, Buf *b, const Value *v, Operand *out) {
   Operand x;
   Operand h;
@@ -999,15 +1167,10 @@ static int list_filter(Low *l, Buf *b, const Value *v, Operand *out) {
   Buf drop = buf_under(&body);
   Buf test = buf_under(&body);
   *out = slot_get(l, res);
-  return lower(l, b, v->args[1], &x) && walk(l, b, x, LIST_REC, 2u, &w) && tail_init(l, b, w.end, res) &&
+  return lower(l, b, v->args[1], &x) && walk(l, b, x, LIST_REC, 2u, &w) && tail_init(l, b, res) &&
          chain_head(l, &body, &w, &h) && apply_into(l, &body, v->args[0], &h, 1u, ts) && prepend(l, &keep, h, res) &&
-         if_flag(l, &test, ex_local(l, ts.w), &keep, &drop) && guard(l, &body, ex_local(l, ts.f), res, &test) &&
+         if_flag(l, &test, ex_local(l, ts.w), &keep, &drop) && splice(l, &body, &test) &&
          chain_end(l, b, &w, &body);
-}
-
-/* An unfold that ends at a trap: END := 1, and the WHILE stops. */
-static int unfold_stop(Low *l, Buf *b, const Walk *w) {
-  return set(l, b, w->end, ex_const(l, 1)) && set(l, b, w->cont, ex_const(l, 0));
 }
 
 /* Push the item of the pair at P, then SEED := the next seed. */
@@ -1017,27 +1180,21 @@ static int unfold_push(Low *l, Buf *b, const Walk *w, const IrExpr *p, Slot seed
   return field_at(l, b, p, 0, &a) && field_at(l, b, p, 1, &s) && chain_push(l, b, w, a) && store(l, b, seed, s);
 }
 
-/* The WHILE body of an unfold: R := G SEED. None stops; a trap or some(trap)
-   stops with END = 1; some(pair) pushes the item. */
+/* The WHILE body of an unfold: R := G SEED. None stops; some(pair) pushes
+   the item. */
 static int unfold_step(Low *l, Buf *b, const Walk *w, const Value *g, Slot seed) {
   Operand s = slot_get(l, seed);
   Operand p;
   Slot rs = slot_new(l);
   Operand r = slot_get(l, rs);
-  Buf stop = buf_under(b);
-  Buf stop_some = buf_under(b);
-  Buf push = buf_under(b);
   Buf some = buf_under(b);
   Buf none = buf_under(b);
-  Buf tag = buf_under(b);
-  return apply_into(l, b, g, &s, 1u, rs) && field_at(l, &some, r.w, 0, &p) && unfold_push(l, &push, w, p.w, seed) &&
-         unfold_stop(l, &stop_some, w) && if_flag(l, &some, p.f, &stop_some, &push) &&
-         set(l, &none, w->cont, ex_const(l, 0)) && if_flag(l, &tag, ex_load(l, r.w, 0), &some, &none) &&
-         unfold_stop(l, &stop, w) && if_flag(l, b, r.f, &stop, &tag);
+  return apply_into(l, b, g, &s, 1u, rs) && field_at(l, &some, r.w, 0, &p) && unfold_push(l, &some, w, p.w, seed) &&
+         set(l, &none, w->cont, ex_const(l, 0)) && if_flag(l, b, ex_load(l, r.w, 0), &some, &none);
 }
 
 /* UNFOLD G LIMIT SEED. The WHILE pushes the items on a chain, then a pass
-   from the last item builds the list. A trap limit gives a trap. */
+   from the last item builds the list. */
 static int unfold(Low *l, Buf *b, const Value *v, Operand *out) {
   Operand lim;
   Operand h;
@@ -1049,11 +1206,10 @@ static int unfold(Low *l, Buf *b, const Value *v, Operand *out) {
   Buf body = buf_under(&in);
   *out = slot_get(l, res);
   return lower(l, b, v->args[1], &lim) && set(l, &in, w.rev, ex_const(l, 0)) && set(l, &in, w.count, ex_const(l, 0)) &&
-         set(l, &in, w.end, ex_const(l, 0)) && set(l, &in, w.cont, ex_const(l, 1)) &&
-         lower_into(l, &in, v->args[2], seed) && unfold_step(l, &step, &w, v->args[0], seed) &&
-         st_while(l, &in, lim.w, w.cont, &step) && tail_init(l, &in, w.end, res) &&
+         set(l, &in, w.cont, ex_const(l, 1)) && lower_into(l, &in, v->args[2], seed) &&
+         unfold_step(l, &step, &w, v->args[0], seed) && st_while(l, &in, lim.w, w.cont, &step) && tail_init(l, &in, res) &&
          field_at(l, &body, ex_local(l, w.rev), 0, &h) && prepend(l, &body, h, res) && chain_end(l, &in, &w, &body) &&
-         guard(l, b, lim.f, res, &in);
+         splice(l, b, &in);
 }
 
 /* A fold step at the node ADDR of the constructor C: ACC := FN applied to
@@ -1073,8 +1229,8 @@ static int fam_case(Low *l, Buf *b, const IrExpr *addr, const Value *fn, const C
 
 /* SWITCH on the tag of the node at ADDR into ACC. When REC_ARMS is 1, the
    arms of the constructors with a recursive field apply their case (else
-   the arms of the ones without). The other arms are not reached; they give
-   a trap. */
+   the arms of the ones without). The other arms are not reached: they are
+   empty. */
 static int fam_switch(Low *l, Buf *b, const IrExpr *addr, const Value *v, const uint32_t *rec, int rec_arms, Slot acc) {
   const FamilyInfo *fam = &l->m->families[v->inst];
   IrBlock *arms = arena_alloc(l->m->arena, ((size_t)fam->ctor_count + 1u) * sizeof *arms);
@@ -1084,8 +1240,7 @@ static int fam_switch(Low *l, Buf *b, const IrExpr *addr, const Value *v, const 
     return oom(l);
   for (i = 0; i < fam->ctor_count; i++) {
     arm = buf_under(b);
-    if (!((rec[i] != NO_REC) == rec_arms ? fam_case(l, &arm, addr, v->args[i], &l->m->ctors[fam->first_ctor + i], rec[i], acc)
-                                         : store(l, &arm, acc, trap_value(l))))
+    if ((rec[i] != NO_REC) == rec_arms && !fam_case(l, &arm, addr, v->args[i], &l->m->ctors[fam->first_ctor + i], rec[i], acc))
       return 0;
     arms[i] = block_of(&arm);
   }
@@ -1104,7 +1259,7 @@ static int family_spine(Low *l, Buf *b, const Value *v, const uint32_t *rec, Ope
   Buf body = buf_under(b);
   *out = slot_get(l, acc);
   return lower(l, b, v->args[fam->ctor_count], &x) && walk(l, b, x, rec, fam->ctor_count, &w) &&
-         fam_switch(l, &in, ex_local(l, w.cur), v, rec, 0, acc) && guard(l, b, ex_local(l, w.end), acc, &in) &&
+         fam_switch(l, &in, ex_local(l, w.cur), v, rec, 0, acc) && splice(l, b, &in) &&
          chain_node(l, &body, &w, &node) && fam_switch(l, &body, node, v, rec, 1, acc) && chain_end(l, b, &w, &body);
 }
 
@@ -1137,15 +1292,15 @@ static int family_fold(Low *l, Buf *b, const Value *v, Operand *out) {
   return rec != 0 ? family_spine(l, b, v, recs, out) : cases_of(l, b, v->args[fam->ctor_count], v->args, fields, fam->ctor_count, out);
 }
 
-/* The two arms of an option or a sum, behind the guard on the flag of X. */
-static int two_arms(Low *l, Buf *b, Operand x, const Buf *a0, const Buf *a1, Slot res) {
+/* The two arms of an option or a sum: a SWITCH on the tag of X. */
+static int two_arms(Low *l, Buf *b, Operand x, const Buf *a0, const Buf *a1) {
   IrBlock *arms = arena_alloc(l->m->arena, 2u * sizeof *arms);
   Buf in = buf_under(b);
   if (arms == NULL)
     return oom(l);
   arms[0] = block_of(a0);
   arms[1] = block_of(a1);
-  return st_switch(l, &in, ex_load(l, x.w, 0), arms, 2u) && guard(l, b, x.f, res, &in);
+  return st_switch(l, &in, ex_load(l, x.w, 0), arms, 2u) && splice(l, b, &in);
 }
 
 /* Lowers the option or sum XV into X. Arm 0 gets RES := X; arm 1 gets P :=
@@ -1166,7 +1321,7 @@ static int carrier_map(Low *l, Buf *b, const Value *v, Operand *out) {
   *out = slot_get(l, res);
   t = slot_get(l, ts);
   return carrier_begin(l, b, v->args[1], res, &x, &a0, &a1, &p) && apply_into(l, &a1, v->args[0], &p, 1, ts) &&
-         block_ops(l, &a1, 1, &t, 1, &y) && store(l, &a1, res, y) && two_arms(l, b, x, &a0, &a1, res);
+         block_ops(l, &a1, 1, &t, 1, &y) && store(l, &a1, res, y) && two_arms(l, b, x, &a0, &a1);
 }
 
 static int carrier_bind(Low *l, Buf *b, const Value *v, Operand *out) {
@@ -1177,7 +1332,7 @@ static int carrier_bind(Low *l, Buf *b, const Value *v, Operand *out) {
   Buf a1 = buf_under(b);
   *out = slot_get(l, res);
   return carrier_begin(l, b, v->args[0], res, &x, &a0, &a1, &p) && apply_into(l, &a1, v->args[1], &p, 1, res) &&
-         two_arms(l, b, x, &a0, &a1, res);
+         two_arms(l, b, x, &a0, &a1);
 }
 
 static int carrier_filter(Low *l, Buf *b, const Value *v, Operand *out) {
@@ -1194,8 +1349,8 @@ static int carrier_filter(Low *l, Buf *b, const Value *v, Operand *out) {
   *out = slot_get(l, res);
   return carrier_begin(l, b, v->args[1], res, &x, &a0, &a1, &p) && apply_into(l, &a1, v->args[0], &p, 1, ts) &&
          store(l, &keep, res, x) && block_ops(l, &drop, 0, NULL, 0, &y) && store(l, &drop, res, y) &&
-         if_flag(l, &test, ex_local(l, ts.w), &keep, &drop) && guard(l, &a1, ex_local(l, ts.f), res, &test) &&
-         two_arms(l, b, x, &a0, &a1, res);
+         if_flag(l, &test, ex_local(l, ts.w), &keep, &drop) && splice(l, &a1, &test) &&
+         two_arms(l, b, x, &a0, &a1);
 }
 
 /* FILTER on a list, or on a sum. */
@@ -1213,20 +1368,18 @@ static int fold_nat(Low *l, Buf *b, const Value *v, Operand *out) {
   *out = slot_get(l, acc);
   a = slot_get(l, acc);
   return lower(l, b, v->args[2], &n) && lower_into(l, &in, v->args[1], acc) && apply_into(l, &body, v->args[0], &a, 1, acc) &&
-         st_repeat(l, &in, n.w, &body) && guard(l, b, n.f, acc, &in);
+         st_repeat(l, &in, n.w, &body) && splice(l, b, &in);
 }
 
-/* Proof contents erase, but forcing a proof must preserve its trap flag. */
+/* A proof erases to 0. Its arguments are still lowered, so each refusal
+   stays the same. */
 static int proof_op(Low *l, Buf *b, const Value *v, uint32_t first, uint32_t count, Operand *out) {
   Operand p;
-  const IrExpr *flag = ex_const(l, 0);
   uint32_t i;
-  for (i = first; i < first + count; i++) {
+  for (i = first; i < first + count; i++)
     if (!lower(l, b, v->args[i], &p))
       return 0;
-    flag = ex_or(l, flag, p.f);
-  }
-  return atoms(l, b, ex_const(l, 0), flag, out);
+  return give(l, out, 0);
 }
 
 static int transport(Low *l, Buf *b, const Value *v, Operand *out) {
@@ -1234,8 +1387,7 @@ static int transport(Low *l, Buf *b, const Value *v, Operand *out) {
   Slot res = slot_new(l);
   Buf in = buf_under(b);
   *out = slot_get(l, res);
-  return lower(l, b, v->args[1], &proof) && lower_into(l, &in, v->args[2], res) &&
-         guard(l, b, proof.f, res, &in);
+  return lower(l, b, v->args[1], &proof) && lower_into(l, &in, v->args[2], res) && splice(l, b, &in);
 }
 
 /* An eliminator on a variable. */
@@ -1312,33 +1464,46 @@ static int lower_stuck(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_TRANSPORT:
     return transport(l, b, v, out);
   case OP_NAT_ADD:
-    return nat_bin(l, b, v, IR_OP_ADD, 1, out);
+    return nat_bin(l, b, v, IR_OP_ADD, out);
   case OP_NAT_SUB:
-    return nat_bin(l, b, v, IR_OP_SUB, 0, out);
+    return nat_bin(l, b, v, IR_OP_SUB, out);
   case OP_NAT_MUL:
-    return nat_bin(l, b, v, IR_OP_MUL, 1, out);
+    return nat_bin(l, b, v, IR_OP_MUL, out);
   case OP_NAT_EQ:
-    return nat_bin(l, b, v, IR_OP_EQ, 0, out);
+    return nat_bin(l, b, v, IR_OP_EQ, out);
   case OP_NAT_LE:
-    return nat_bin(l, b, v, IR_OP_LE, 0, out);
+    return nat_bin(l, b, v, IR_OP_LE, out);
   case OP_NAT_ADD_OK:
     return nat_fit(l, b, v, IR_OP_ADD_CARRY, out);
   case OP_NAT_MUL_OK:
     return nat_fit(l, b, v, IR_OP_MUL_CARRY, out);
   case OP_FLAG_IF:
     return flag_if(l, b, v, out);
+  case OP_U256_ADD:
+    return word_op(l, b, v, WORD_ADD, out);
+  case OP_U256_SUB:
+    return word_op(l, b, v, WORD_SUB, out);
+  case OP_U256_LE:
+    return word_op(l, b, v, WORD_LE, out);
+  case OP_U256_EQ:
+  case OP_ADDR_EQ:
+    return word_op(l, b, v, WORD_EQ, out);
+  case OP_TO_U256:
+    return word_op(l, b, v, WORD_OF_NAT, out);
+  case OP_TO_NAT:
+    return word_op(l, b, v, WORD_TO_NAT, out);
+  case OP_ADDR_TO_U256:
+    return word_op(l, b, v, WORD_ADDR_TO_U256, out);
+  case OP_U256_ADD_OK:
+    return word_op(l, b, v, WORD_ADD_OK, out);
+  case OP_U256_MUL:
+    return word_op(l, b, v, WORD_MUL, out);
+  case OP_U256_MUL_OK:
+    return word_op(l, b, v, WORD_MUL_OK, out);
   case OP_G1_OF:
   case OP_G1_X:
   case OP_G1_Y:
   case OP_G1_GEN:
-  case OP_U256_ADD:
-  case OP_U256_SUB:
-  case OP_U256_LE:
-  case OP_U256_EQ:
-  case OP_TO_U256:
-  case OP_TO_NAT:
-  case OP_ADDR_EQ:
-  case OP_ADDR_TO_U256:
   case OP_HASH:
   case OP_EC_ADD:
   case OP_EC_MUL:
@@ -1346,8 +1511,6 @@ static int lower_stuck(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_ZK_HP_AT:
   case OP_ZK_SIGN_AT:
   case OP_ZK_VERIFY_AT:
-  case OP_U256_ADD_OK:
-  case OP_U256_MUL_OK:
     return word_refused(l);
   case OP_KMAP_OF:
   case OP_KMAP_GET:
@@ -1360,15 +1523,13 @@ static int lower_stuck(Low *l, Buf *b, const Value *v, Operand *out) {
 static int lower_value(Low *l, Buf *b, const Value *v, Operand *out) {
   switch (v->kind) {
   case VAL_NAT:
-    return give(l, out, v->nat, 0);
-  case VAL_TRAP:
-    return give(l, out, 0, 1);
+    return give(l, out, v->nat);
   case VAL_WORD:
-    return word_refused(l);
+    return word_lit(l, b, v, out);
   case VAL_UNIV:
   case VAL_PI:
   case VAL_SIGMA:
-    return give(l, out, 0, 0);
+    return give(l, out, 0);
   case VAL_LAM:
   case VAL_APP:
     return closure(l);
@@ -1399,13 +1560,26 @@ static int lower(Low *l, Buf *b, const Value *v, Operand *out) {
   return ok && (!memo_kind(v) || memo_put(l, b, v, *out));
 }
 
-/* The entry INDEX, applied to a variable for each parameter. Only the
-   result is strict: its flag runs TRAP. */
+/* The entry INDEX, applied to a variable for each parameter. The body ends
+   in RETURN of the result word. */
+/* The allocation bound pass (PLAN T-4, src/bound.c). An entry refuses when
+   the heap of one call has no constant bound. */
+static int heap_bound(Low *l, IrFunc *fn) {
+  const char *why = NULL;
+  switch (ir_heap_bound(fn, IR_HEAP_LIMIT, &fn->heap_bytes, &why)) {
+  case IR_HEAP_BOUND_OK:
+    return 1;
+  case IR_HEAP_BOUND_NONE:
+    return diag_fail(l->m->diag, "REFUSE_LOWER", l->m->def, "the heap of a call has no constant bound: %s", why);
+  case IR_HEAP_BOUND_OOM:
+    return oom(l);
+  }
+  return 0;
+}
+
 static int lower_entry(Machine *m, uint32_t index, const Entry *e, IrFunc *fn) {
   Low l;
   Buf body = buf_under(NULL);
-  Buf trap = buf_under(NULL);
-  Buf none = buf_under(NULL);
   IrScalar *params = arena_alloc(m->arena, ((size_t)e->param_count + 1u) * sizeof *params);
   const Value *v;
   const Value *x;
@@ -1420,20 +1594,19 @@ static int lower_entry(Machine *m, uint32_t index, const Entry *e, IrFunc *fn) {
     return oom(&l);
   v = def_value(m, index);
   for (k = 0; k < e->param_count && v != NULL; k++) {
-    params[k] = e->param_flag[k] ? IR_SCALAR_FLAG : IR_SCALAR_NAT;
-    x = fresh(&l, operand(ex_local(&l, k), ex_const(&l, 0)));
+    params[k] = scalar_of(e->param_kind[k]);
+    x = fresh(&l, operand(ex_local(&l, k)));
     v = x == NULL ? NULL : apply_value(m, v, x);
   }
-  if (!got(&l, v) || !lower(&l, &body, v, &r) || !emit(&l, &trap, stmt_new(&l, IR_STMT_TRAP)) ||
-      !if_flag(&l, &body, r.f, &trap, &none) || !emit(&l, &body, stmt_expr(&l, IR_STMT_RETURN, r.w)))
+  if (!got(&l, v) || !lower(&l, &body, v, &r) || !emit(&l, &body, stmt_expr(&l, IR_STMT_RETURN, r.w)))
     return 0;
   fn->name = m->defs[index].name;
   fn->params = params;
   fn->param_count = e->param_count;
-  fn->result = e->result_flag ? IR_SCALAR_FLAG : IR_SCALAR_NAT;
+  fn->result = scalar_of(e->result_kind);
   fn->local_count = l.local_count;
   fn->body = block_of(&body);
-  return 1;
+  return heap_bound(&l, fn);
 }
 
 int lower_program(Machine *m, IrProgram *prog) {

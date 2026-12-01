@@ -4,8 +4,8 @@ CC ?= cc
 CFLAGS = -std=c99 -Wall -Werror -Isrc
 CLANG_FLAGS = -std=c99 -Wall -Wextra -Wswitch-enum -Werror -fsyntax-only -Isrc
 FRONT = src/front/base.c src/front/lexer.c src/front/u256.c src/front/keccak.c src/front/bn254.c src/front/blsag.c src/front/parser.c src/front/front.c src/front/eval.c src/front/check.c src/front/lower.c
-TARGET = src/wasm.c
-SRC = src/main.c $(FRONT) $(TARGET)
+TARGET = src/wasm.c src/scan.c
+SRC = src/main.c src/bound.c $(FRONT) $(TARGET)
 FRONT_TOOL = test/fronttool.c $(filter-out src/front/front.c src/front/lower.c,$(FRONT))
 HEADERS = $(wildcard src/*.h src/front/*.h)
 

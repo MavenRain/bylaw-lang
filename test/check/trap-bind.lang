@@ -2,5 +2,5 @@
 -- Its first open obligation is a REFUSE_TRAP refusal.
 def noNats : List Nat := nil
 def upFrom : (n : Nat) -> List Nat := fun (n : Nat) => unfold (fun (k : Nat) => some (pair k (flagIf (natAddOk k 1) (natAdd k 1) 0))) n 1
--- The result of F for item 2 has a trap tail.
+-- The result of F for item 2 holds an open overflow obligation (REFUSE_TRAP).
 def bindTrap : (n : Nat) -> Nat := fun (n : Nat) => fold (fun (x : Nat) (acc : Nat) => x) 0 (bind (upFrom n) (fun (x : Nat) => flagIf (natEq x 2) (fold (fun (o : List Nat) => o) noNats (natAdd 18446744073709551615 1)) (cons x noNats)))

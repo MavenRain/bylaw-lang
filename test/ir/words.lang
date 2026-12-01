@@ -1,0 +1,21 @@
+-- S3 U6a part b: words in an entry (Q-S3-2). The 6 entries of part b have Nat or Flag
+-- parameters and a Nat or Flag result. The body makes U256 and Addr values
+-- (a four-word heap block each) and reads them. test/grid.awk covers each entry (U6b part b).
+def nFit : Nat -> Nat -> Flag := fun (n m : Nat) => u256Le (u256Add (toU256 n) (toU256 m)) (toU256 18446744073709551615)
+def nDiff : Nat -> Nat -> Nat := fun (n m : Nat) => toNat (u256Sub (toU256 n) (toU256 m))
+def nEq : Nat -> Nat -> Flag := fun (n m : Nat) => u256Eq (toU256 n) (toU256 m)
+def nOk : Nat -> Nat -> Flag := fun (n m : Nat) => u256AddOk (u256Sub 115792089237316195423570985008687907853269984665640564039457584007913129639935u (toU256 n)) (toU256 m)
+def aSame : Flag -> Flag := fun (f : Flag) => addrEq (flagIf f 0x00000000000000000000000000000000000000aa 0xffffffffffffffffffffffffffffffffffffffff) 0x00000000000000000000000000000000000000aa
+def aWide : Flag -> Flag := fun (f : Flag) => u256Eq (addrToU256 (flagIf f 0xffffffffffffffffffffffffffffffffffffffff 0x0000000000000000000000000000000000000001)) 1461501637330902918203684832716283019655932542975u
+-- S3 U6a part c: word parameters and results (D6, D7). test/grid.awk covers
+-- these entries too (U6b part b); the `words` rows of test/gate.sh test values off the grid.
+def wAdd : U256 -> U256 -> U256 := fun (a b : U256) => flagIf (u256AddOk a b) (u256Add a b) 0u
+def wSub : U256 -> U256 -> U256 := fun (a b : U256) => u256Sub a b
+def wLe : U256 -> U256 -> Flag := fun (a b : U256) => u256Le a b
+def wEq : U256 -> U256 -> Flag := fun (a b : U256) => u256Eq a b
+def wNat : U256 -> Nat := fun (a : U256) => flagIf (u256Le a 18446744073709551615u) (toNat a) 0
+def aEq : Addr -> Addr -> Flag := fun (a b : Addr) => addrEq a b
+def aU : Addr -> U256 := fun (a : Addr) => addrToU256 a
+def wMix : Flag -> Addr -> Flag -> Addr := fun (f : Flag) (a : Addr) (g : Flag) => flagIf f a (flagIf g a 0x0000000000000000000000000000000000000000)
+def wMul : U256 -> U256 -> U256 := fun (a b : U256) => flagIf (u256MulOk a b) (u256Mul a b) 0u
+def wMulOk : U256 -> U256 -> Flag := fun (a b : U256) => u256MulOk a b

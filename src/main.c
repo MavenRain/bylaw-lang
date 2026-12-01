@@ -16,7 +16,8 @@ typedef enum {
   CMD_IR,
   CMD_ABI,
   CMD_BUILD,
-  CMD_OBLIGATIONS
+  CMD_OBLIGATIONS,
+  CMD_SCAN
 } Command;
 
 typedef struct {
@@ -39,6 +40,7 @@ static const struct {
   {"abi", CMD_ABI},
   {"build", CMD_BUILD},
   {"obligations", CMD_OBLIGATIONS},
+  {"scan", CMD_SCAN},
 };
 
 static int usage(FILE *err) {
@@ -47,7 +49,8 @@ static int usage(FILE *err) {
         "       langc ir PROG\n"
         "       langc abi PROG\n"
         "       langc build PROG -o OUT [--runtime]\n"
-        "       langc obligations PROG\n", err);
+        "       langc obligations PROG\n"
+        "       langc scan MODULE.wasm\n", err);
   return 2;
 }
 
@@ -84,6 +87,7 @@ static int parse_options(int argc, char **argv, Options *opt, Diag *diag) {
     case CMD_IR:
     case CMD_ABI:
     case CMD_OBLIGATIONS:
+    case CMD_SCAN:
       return argc == 3 ? 1 : diag_fail(diag, "USAGE", NULL, "too many arguments");
     case CMD_EVAL:
       if (argc < 4) return diag_fail(diag, "USAGE", NULL, "eval needs a definition name");
@@ -130,6 +134,7 @@ static int run_target(const Options *opt, Machine *machine, Diag *diag) {
     case CMD_EVAL:
     case CMD_BUILD:
     case CMD_OBLIGATIONS:
+    case CMD_SCAN:
       break;
   }
   out = fopen(opt->out_path, "wb");
@@ -141,6 +146,8 @@ static int run_target(const Options *opt, Machine *machine, Diag *diag) {
 static int run(const Options *opt, Arena *arena, Diag *diag) {
   char *text = NULL;
   size_t len = 0;
+  /* S3 U1: the scan reads a built module, not a program. */
+  if (opt->command == CMD_SCAN) return target_scan(opt->prog_path, stdout, stderr);
   if (!read_source(arena, opt->prog_path, &text, &len, diag)) return 2;
   DeclList decls;
   if (!front_load(arena, opt->prog_path, text, len, &decls, diag)) return 1;
@@ -159,6 +166,7 @@ static int run(const Options *opt, Arena *arena, Diag *diag) {
     case CMD_IR:
     case CMD_ABI:
     case CMD_BUILD:
+    case CMD_SCAN:
       break;
   }
   return run_target(opt, &machine, diag);

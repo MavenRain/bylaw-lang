@@ -49,7 +49,7 @@ def loses : U256 -> U256 -> Flag := fun (b : U256) (x : U256) => both (notF (u25
 -- A transfer. When f == t, no field changes. When x == 0, no count changes.
 def stepT : State -> Addr -> Addr -> U256 -> Entry State :=
   fun (s : State) (f : Addr) (t : Addr) (x : U256) =>
-    flagIf (u256AddOk (mapGet (bal s) t) x) (ok (makeState
+    flagIf (addrEq f t) (ok s) (flagIf (u256AddOk (mapGet (bal s) t) x) (ok (makeState
       (mapSet (mapSet (bal s) f (flagIf (addrEq f t) (mapGet (bal s) f) (u256Sub (mapGet (bal s) f) x)))
         t (flagIf (addrEq f t) (mapGet (bal s) t) (u256Add (mapGet (bal s) t) x)))
       (dec (inc (holders s) (both (notF (addrEq f t)) (gains (mapGet (bal s) t) x)))
@@ -59,14 +59,14 @@ def stepT : State -> Addr -> Addr -> U256 -> Entry State :=
       (lockEnd s) (bound s)
       (used s) (clsOf s) (expires s) (ringX s) (ringY s)
       (pCapN s) (pCapCN s) (pLockD s) (pRegD s) (issuers s) (passCls s)))
-      (refused 2)
+      (refused 2))
 
 -- A mint. A mint of x > 0 moves the lock end of t to the later of the two
 -- times. The lock length is the state word pLockD. A mint of 0 changes
 -- nothing.
 def stepM : State -> Env -> Addr -> U256 -> Entry State :=
   fun (s : State) (e : Env) (t : Addr) (x : U256) =>
-    flagIf (u256AddOk (mapGet (bal s) t) x) (flagIf (natAddOk (now e) (pLockD s)) (ok (makeState
+    flagIf (u256Eq x 0u) (ok s) (flagIf (u256AddOk (mapGet (bal s) t) x) (flagIf (natAddOk (now e) (pLockD s)) (ok (makeState
       (mapSet (bal s) t (u256Add (mapGet (bal s) t) x))
       (inc (holders s) (gains (mapGet (bal s) t) x))
       (bump (holdersIn s) (clsCode s t) (gains (mapGet (bal s) t) x))
@@ -75,7 +75,7 @@ def stepM : State -> Env -> Addr -> U256 -> Entry State :=
       (used s) (clsOf s) (expires s) (ringX s) (ringY s)
       (pCapN s) (pCapCN s) (pLockD s) (pRegD s) (issuers s) (passCls s)))
       (refused 2))
-      (refused 2)
+      (refused 2))
 
 -- A burn.
 def stepB : State -> Addr -> U256 -> Entry State :=
@@ -323,6 +323,12 @@ def sigE : List U256 := unsig (zkSignAt (ring r1 1u) (zkKey 0) selfWord (addrToU
 def r2 : State := stateOr r1 (regSet r1 eD 1u (g1X img0) (g1Y img0))
 -- S2 U2 fit test: now + pRegD is above 2^64 - 1, so regSet gives refused 2.
 def fitReg : Entry State := regSet r1 (makeEnv 18446744073709551615 0u dave selfAddr) 1u 1u 2u
+-- S3 U0 (Q-S3-7 (a)). Finding A: a self-transfer changes nothing, also when
+-- bal + x does not fit. Finding B: a zero mint changes nothing, also when
+-- now + pLockD does not fit. Before the fix, each gave refused 2.
+def sMax : State := stepS init e0 (mint alice 115792089237316195423570985008687907853269984665640564039457584007913129639935u)
+def selfMax : Entry State := stepT sMax alice alice 1u
+def zeroLate : Entry State := stepM s1 (makeEnv 18446744073709551615 0u testToken selfAddr) alice 0u
 
 -- register: the signature of dave verifies at the contract word, for dave and
 -- class 1 only.

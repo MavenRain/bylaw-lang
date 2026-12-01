@@ -73,11 +73,13 @@ L206-209) and at a depth of 2000 (`EVAL_DEPTH`, L399-401).
 
 - `natSub 4 9` gives 0 (L210). The literal 2^64 - 1 evaluates (L214); 2^64
   is `LEX_NAT_RANGE` (L264-266).
-- `natAdd` and `natMul` trap on u64 overflow: `eval` prints `trap` on
-  stdout, `langc: EVAL_OVERFLOW: NAME: ...` on stderr, and exits 0
-  (L222-225, L235-238). `def sum : Option Nat := natAdd 2 3` is
-  `TYPE_MISMATCH` (L227). The edge 4294967295 * 4294967297 = 2^64 - 1 does
-  not trap (L240).
+- Before S2, `natAdd` and `natMul` trapped on u64 overflow: `eval`
+  printed `trap` on stdout, `langc: EVAL_OVERFLOW: NAME: ...` on stderr,
+  and exited 0 (L222-225, L235-238). Since S2, the checker discharges
+  the no-overflow obligation or refuses the program with `REFUSE_TRAP`
+  (rule R1), and `eval` has no `trap` result.
+  `def sum : Option Nat := natAdd 2 3` is `TYPE_MISMATCH` (L227). The
+  edge 4294967295 * 4294967297 = 2^64 - 1 does not trap (L240).
 - Traps are lazy: `flagIf flagYes 1 (natAdd max 1)` gives 1 (L244).
 - The eliminator is `fold` (L248). `natDiv`, `natMod` and `natRec` are
   `NAME_UNKNOWN` (L252-260).
@@ -142,8 +144,9 @@ No command lists the axioms. A program cannot declare one:
    scope, and they write `Eq` in place of `Path` (sections 2, 9).
 2. The run scripts of restrict-lang become nullary definitions and `eval`
    rows, because the host has no `run` verb (section 1).
-3. `natAdd`, `natMul` and the lazy trap flags are trap sites that R1
-   removes in S2 and S3 (section 4; `docs/PLAN.md` section 2).
+3. `natAdd`, `natMul` and the lazy trap flags were trap sites. R1 removed
+   them in S2 (the checker) and S3 (the lowering) (section 4;
+   `docs/PLAN.md` section 2).
 4. `U256`, `Addr` and `Map K V` are new core types in C, because a program
    cannot declare a family and Wasm MVP has no 256-bit type (sections 4, 7;
    O8).

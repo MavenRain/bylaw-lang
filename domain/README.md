@@ -33,7 +33,7 @@ family NAME (param : T)* := ctor (field : T)* | ctor (field : T)* ...
   with fields takes a function. A recursive field arrives folded.
 
 In the IR, a constructor value is a heap block. Word 0 is the constructor
-index, in declaration order. Each field has a word and a trap flag.
+index, in declaration order. Each field has one word.
 A `fold` over a family with one recursive field lowers to a loop.
 A family with two or more recursive fields cannot be folded at run time
 (`REFUSE_RUNTIME_TREE`, see `docs/CAPABILITY.md`).

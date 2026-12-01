@@ -36,34 +36,27 @@ typedef enum {
 void blsag_reduce(U256 *out, const U256 *x);
 /* The test key x_i = hash(tag, i) mod r. */
 void blsag_key(U256 *out, uint64_t i);
-/* H_p(P) by try and increment: x_k = hash(hash(P.x, P.y), k) from k = 0; the
-   first x_k below p with x_k^3 + 3 a square gives the point, with y the
-   smaller root. *COUNTER gets k. 1, or 0 when BLSAG_HP_TRIES counters fail.
-   OUT can be P. */
-int blsag_hash_point(G1 *out, uint32_t *counter, const G1 *p);
 /* The ring digest: D_0 = hash(P_0.x, P_0.y) and D_k = hash(hash(D_(k minus
    1), P_k.x), P_k.y). N is 1 to BLSAG_RING_MAX. */
 void blsag_digest(U256 *out, const G1 *ring, uint32_t n);
-/* Signs the vote (POLL, CHOICE) for the ring with the key X, whose point x G
-   must be in the ring. SIG gets the N + 3 words c_1, s_1 to s_n, I.x, I.y.
-   Deterministic scalars bind tag, X, ring digest, poll, choice, index and
-   role (private alpha or public response). 1, or 0 when N is 0 or above
-   BLSAG_RING_MAX, X is 0 or r or more, or x G is not in the ring. */
-int blsag_sign(U256 *sig, const G1 *ring, uint32_t n, const U256 *x, const U256 *poll, const U256 *choice);
-/* Checks the N + 3 words SIG for the ring and the vote: accept when the
-   chain closes (c_(n+1) = c_1), each s_i is below r and I is not (0, 0). No
-   range test on c_1. */
-BlsagVerdict blsag_verify(const G1 *ring, uint32_t n, const U256 *poll, const U256 *choice, const U256 *sig);
 
 /* The context ops (restrict-lang S5, Q-S5-1 (a), O8). W is the context word
    (the contract word) and M the message word (the wallet word). */
-/* H_p at W: blsag_hash_point with the seed hash(hash(P.x, P.y), W). */
+/* H_p(P) at W by try and increment: x_k = hash(S, k) from k = 0 with the
+   seed S = hash(hash(P.x, P.y), W); the first x_k below p with x_k^3 + 3 a
+   square gives the point, with y the smaller root. *COUNTER gets k. 1, or 0
+   when BLSAG_HP_TRIES counters fail. OUT can be P. */
 int blsag_hash_point_at(G1 *out, uint32_t *counter, const G1 *p, const U256 *w);
-/* blsag_sign with H_p at W for each ring member, W in the place of the poll
-   and M in the place of the choice. The key image is I = x H_p at W (P), so
-   one key gives another key image in each context. */
+/* Signs the message M for the ring with the key X, whose point x G must be
+   in the ring, with H_p at the context W for each ring member (W also takes
+   the place of the poll id). SIG gets the N + 3 words c_1, s_1 to s_n, I.x,
+   I.y. Deterministic scalars bind tag, X, ring digest, W, M, index and role.
+   1, or 0 when N is 0 or above BLSAG_RING_MAX, X is 0 or r or more, or x G
+   is not in the ring. */
 int blsag_sign_at(U256 *sig, const G1 *ring, uint32_t n, const U256 *x, const U256 *w, const U256 *m);
-/* blsag_verify for a signature of blsag_sign_at. */
+/* Checks the N + 3 words SIG of blsag_sign_at for the ring, W and M: accept
+   when the chain closes (c_(n+1) = c_1), each s_i is below r and I is not
+   (0, 0). No range test on c_1. */
 BlsagVerdict blsag_verify_at(const G1 *ring, uint32_t n, const U256 *w, const U256 *m, const U256 *sig);
 
 #endif
