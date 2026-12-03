@@ -78,18 +78,33 @@ The compiler enforces these rules:
 build/langc check PROG
 build/langc eval PROG NAME [ARGS...]
 build/langc ir PROG
+build/langc cost PROG
 build/langc abi PROG
-build/langc build PROG -o OUT [--runtime]
+build/langc build PROG -o OUT [--runtime] [--meter]
+build/langc obligations PROG
+build/langc scan MODULE.wasm
 ```
 
 - `check` prints `ok`, or refuses the program.
 - `eval` prints the normal form of `NAME`. Each argument is a decimal
-  number. `eval` checks the program first, so an open trap obligation
-  refuses with `REFUSE_TRAP`. `eval` has no `trap` result (rule R1).
+  number (or `Nu` / `0x...` for `U256` / `Addr`). `eval` checks the
+  program first, so an open trap obligation refuses with `REFUSE_TRAP`.
+  `eval` has no `trap` result (rule R1) and stays budget-free
+  (Q-S4-4 (a)).
 - `ir` prints the first-order IR. It has one `func` for each entry.
+- `cost` prints `NAME steps=S heap=H depth=D` for each entry (`S` at
+  most `IR_COST_LIMIT` = 2^32 IR steps, `H` at most `IR_HEAP_LIMIT` =
+  2^30 bytes, call depth `D = 1`; Q-S4-1 (a), Q-S4-2 (a)). An entry
+  with no constant heap or steps bound, or above a limit, refuses with
+  `REFUSE_LOWER`.
 - `abi` prints the name of each entry, one for each line.
 - `build` writes the Wasm module to `OUT`. On this target, `--runtime`
-  gives the same bytes.
+  gives the same bytes. `--meter` adds the exported mutable `i64`
+  global `$steps` and counts the IR steps of each call; plain builds
+  omit global 1 and meter code.
+- `obligations` prints each open trap obligation with its fix hint.
+- `scan` checks the code section of `MODULE.wasm` for trap opcodes
+  (exit 1 on any trap opcode).
 
 The exit status is 0 for success, 1 for a refused program and 2 for a
 usage or IO error. A diagnostic on stderr has the form
@@ -97,21 +112,30 @@ usage or IO error. A diagnostic on stderr has the form
 
 ## Entries
 
-An entry is a top-level program definition whose declared type is `Nat`,
-`Flag`, `U256` or `Addr`, or a first-order function from arguments of
-these types to a result of these types. `build` exports each entry by
-its name. The module exports its memory as `memory`, or `$memory` if an
-entry is named `memory`. A `Nat` or `Flag` parameter is an `i64`. A
-`U256` or `Addr` parameter is four `i64` parameters, limb 0 first. Other
-definitions are not exported.
+An entry is a top-level program definition whose declared type is `A` or
+`Entry A`, or a first-order function from `Nat`, `Flag`, `U256` or `Addr`
+arguments to `A` or `Entry A` (where `A` is `Nat`, `Flag`, `U256` or
+`Addr`; Q-S4-5 (a)). `build` exports each entry by its name and exports
+its IR-step cost bound as the immutable `i64` global `NAME$cost` (a
+source name cannot contain `$`; Q-S4-2 (a)). The module exports its
+memory as `memory`, or `$memory` if an entry is named `memory`, and with
+`--meter` exports the mutable `i64` global `$steps`. A `Nat` or `Flag`
+parameter is an `i64`. A `U256` or `Addr` parameter is four `i64`
+parameters, limb 0 first. Other definitions are not exported.
 
 Each entry has two `i64` results: the status and the value. Status 0 is
-`ok`, and the value is the result. For a `U256` or `Addr` result, the
-value is a pointer to the word in the exported memory, good until the
-next call. Status 1 is `refused`, and the value is the 1-based position of
-the first bad argument (a `Flag` larger than 1 or an `Addr` larger than
-2^160 - 1).
-Status 2 stays free for `Underfunded` (slice S4).
+`ok`, and the value is the result (for `Entry A`, `ok v` gives `(0, v)`).
+For a `U256` or `Addr` result, the value is a pointer to the word in the
+exported memory, good until the next call. Status 1 is `refused`: for a
+bad argument, the value is the 1-based position of the first bad argument
+(a `Flag` larger than 1 or an `Addr` larger than 2^160 - 1); for `Entry
+A`, `refused c` gives `(1, c)`. Status 2 is `underfunded`: when the host
+import `env.budget_left` returns less than the entry's IR-step bound `B`,
+the prologue returns `(2, B)` (`Underfunded B`, Q-S3-13); for `Entry A`,
+`underfunded n` gives `(2, n)`. `test/run-wasm.mjs --budget N` sets
+`env.budget_left` (default 2^64 - 1) and prints `underfunded NEED` for
+status 2; `test/run-wasm.mjs --costs FILE` verifies and prints each
+`NAME$cost` export.
 
 `Nat` is an unsigned 64-bit integer. `natAdd` and `natMul` have a
 no-overflow obligation (2^64 - 1): the checker discharges it or refuses
@@ -124,11 +148,16 @@ Compilation is partial evaluation. The compiler normalizes the body of
 each entry with the parameters as free variables. Types and universes erase.
 Proof contents erase, and no trap flag remains. A lambda stays only as the direct function argument of
 `fold`, `unfold`, `map`, `bind`, `filter`, `either` or `option`. The
-lowering puts its body into a loop or a branch. The lowering refuses two
-programs with a HOST-LIMIT code (see `docs/CAPABILITY.md`):
+lowering puts its body into a loop or a branch. The lowering refuses
+programs outside the first-order Wasm subset with a HOST-LIMIT code
+(see `docs/host/CAPABILITY.md` and `SPEC.md`):
 
 - `REFUSE_RUNTIME_CLOSURE`: a function value must exist at run time.
 - `REFUSE_RUNTIME_TREE`: a fold walks a tree that exists only at run time.
+- `REFUSE_ENTRY`: an `Entry` value exists at run time outside the result
+  of an entry (Q-S4-5 (a)).
+- `REFUSE_WORD` (G1, `hash`, EC and zk operations until S6), `REFUSE_MAP`
+  (run-time `Map`) and `REFUSE_ELIM` (`elim` on a run-time value).
 
 ## No traps (rule R1)
 
@@ -149,17 +178,34 @@ Decision record: the repository owner ruled rule R1 and the S3 lowering
 
 ## Wasm layout
 
-- The module has one fixed memory (its minimum is its maximum) and one
-  mutable `i64` global, the heap pointer. It has no
-  `memory.grow`.
-- Function 0 is the internal allocator `alloc (bytes : i32) -> i64`. It
-  increases the heap pointer. The allocation bound pass gives each entry
-  a constant heap bound, and the memory holds it (Q-S3-8 (a)). An entry
-  with no constant bound refuses with `REFUSE_LOWER`.
-- Function 1 + K is entry K. Each entry first sets the heap pointer to 0,
-  so each call starts with an empty heap.
-- The entry decodes each argument first. A `Flag` argument larger than 1
-  gives status 1 and its position (Q-S3-13).
+- The module has one fixed memory (its minimum is its maximum, with no
+  `memory.grow`). Global 0 is the mutable `i64` heap pointer. With
+  `--meter`, global 1 is the mutable `i64` step counter exported as
+  `$steps` (omitted in plain builds). Global `1 + meter + K` is the
+  immutable `i64` IR-step bound of entry K, exported as `NAME$cost`
+  (Q-S4-2 (a)).
+- Function 0 is the host import `env.budget_left` of type `() -> i64`
+  (S4 U3a).
+- Function 1 is the internal allocator `alloc (bytes : i32) -> i64`. It
+  increases the heap pointer. The bound pass (`src/bound.c`,
+  `src/bound.h`) gives each entry a constant heap bound (at most
+  `IR_HEAP_LIMIT` = 2^30 bytes; Q-S3-8 (a)) and a constant IR-step cost
+  bound B (at most `IR_COST_LIMIT` = 2^32 steps; Q-S4-1 (a): the
+  prologue constant `1 + P` for `P` IR parameters plus 1 for each IR
+  statement run), and the memory holds the largest heap bound. A loop
+  whose body holds a list walk (`cells`, such as `bind` on a run-time
+  list) unrolls up to `IR_UNROLL_CAP = 16` iterations (`IR_UNROLL_WORK =
+  1024` per pass; Q-S4-3 (a), S4 U5), lifting the S3 `bind` HOST-LIMIT
+  within the unroll, heap and steps limits. An entry with no constant
+  heap or steps bound, with a list walk in an open loop or a loop above
+  `IR_UNROLL_CAP`, or above a limit refuses with `REFUSE_LOWER`.
+- Function `2 + K` is entry K. With `--meter`, the entry first sets
+  `$steps` to `1 + P` and adds 1 before each IR statement. Next, it
+  calls `env.budget_left`; if the unsigned result is less than B, it
+  returns `(2, B)` (`Underfunded B`, Q-S3-13). Then it sets the heap
+  pointer to 0, so each call starts with an empty heap, and decodes each
+  argument: a `Flag` larger than 1 or an `Addr` larger than 2^160 - 1
+  gives status 1 and its 1-based position.
 - A word is 8 bytes. A heap block holds the tag in word 0 and field K in
   word 1 + K.
 - A tag switch is nested blocks and `br_table`. The default label is the
@@ -187,16 +233,24 @@ how to replace the sample domain.
 | `restrict evals: 75 checked` | `langc eval` gives each result in `test/restrict/expect.txt` |
 | `ir: 10 lowered` | `langc ir` lowers each example, with one `func` for each `abi` line |
 | `wasm: 14 modules valid` | `langc build` writes a module for each example and for `test/ir/spine.lang`, `test/ir/lazy.lang`, `test/ir/proof-trap.lang` and `test/ir/words.lang`; `wasm-validate` and `wasm-objdump -x` accept it |
-| `differential: 1651 cases, 0 mismatches` | node runs each entry on the grid of `test/grid.awk`; each result is equal to the `langc eval` result |
+| `differential: 1679 cases, 0 mismatches` | node runs each entry on the grid of `test/grid.awk`; each result is equal to the `langc eval` result |
 | `scan: 14 modules compared, 0 trap sites` | `langc scan` finds no trap opcode in the code section of each module (`test/scan/expect.txt`) |
 | `decode: 13 rows checked` | node calls entries with a bad argument; each call gives status 1 and the position of the argument (Q-S3-13) |
+| `underfunded: 6 rows checked` | node calls each entry of `test/ir/decode.lang` at budget `B - 1` (`underfunded B`) and at budget `B` (Q-S4-4 (a)) |
 | `words: 33 rows checked` | node calls the word entries of `test/ir/words.lang` and reads each `U256` or `Addr` result from `memory` (Q-S3-14) |
+| `entry status: 5 rows checked` | node checks status 0, 1 and 2 and budget `B - 1` / `B` on `tier` (`Entry Nat`) in `examples/entries.lang` (Q-S4-5 (a)) |
+| `cost globals: 15 modules, 68 entries checked` | `test/run-wasm.mjs --costs` checks each exported immutable `NAME$cost` global against `langc cost` (Q-S4-2 (a)) |
+| `cost: 8 rows checked` | `langc cost` reports one bound line per entry and matches hand-counted pins (S4 U1) |
+| `metered: 1679 cases, 0 over bound` | `langc build --meter` runs each grid case, matches the plain result, passes `langc scan` and stays at most the `langc cost` steps bound (Q-S4-1 (a)) |
 | `gate: 0 failures` | the sum of all failures |
 
 The gate also checks the usage and IO exit codes, five `eval` refusals,
 `test/ir/closure.lang` (`REFUSE_RUNTIME_CLOSURE`), `test/ir/tree.lang`
-(`REFUSE_RUNTIME_TREE`), the 13 cases of `test/ir/spine.lang` and the
-absence of em-dashes and en-dashes in the kit.
+(`REFUSE_RUNTIME_TREE`), `test/ir/entry.lang` (`REFUSE_ENTRY`),
+`test/ir/bind-walk.lang`, `test/ir/unbounded.lang` and `test/ir/steps.lang`
+(`REFUSE_LOWER`), the `$memory` export on `test/ir/decode.lang`, the 15
+eval cases of `test/ir/spine.lang` (including `bindUp` and `bindSkip`) and
+the absence of em-dashes and en-dashes in the kit.
 `perl bin/doc-check.pl hosts/tcc-wasm` must report 0 problems.
 
 ## Known limits
@@ -206,11 +260,15 @@ absence of em-dashes and en-dashes in the kit.
 - With no expected type, `either`, `map` and `cong` take the result type
   of the function at a fresh variable. A dependent result needs a
   declared type.
-- A definition with a `List`, `Prod` or other non-scalar result is not an
-  entry. `ir` and `abi` skip it.
-- `langc eval` stops after 20000000 steps (`EVAL_FUEL`). The Wasm module
-  has no step limit, so a large loop count can run on Wasm and stop in
-  `eval`. The grid uses large values only for entries with no loop.
+- A definition whose result is not `Nat`, `Flag`, `U256`, `Addr` or
+  `Entry A` (for one of those four types) is not an entry. `ir`, `cost`
+  and `abi` skip it.
+- `langc eval` stops after 20000000 steps (`EVAL_FUEL`) and stays
+  budget-free (Q-S4-4 (a)). Every lowered Wasm entry has a static
+  IR-step bound at most `IR_COST_LIMIT` (2^32 steps), enforced at entry
+  against `env.budget_left`; loops in lowered entries require constant
+  bounds (at most `IR_UNROLL_CAP = 16` when the body holds a list walk).
+  The grid uses large values only for entries with no loop.
 - The arena of `langc` and the Wasm memory each stop at 1 GiB.
 - Source files are at most 1 MiB. `Nat` literals are at most
   18446744073709551615.

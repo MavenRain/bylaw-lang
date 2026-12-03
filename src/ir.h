@@ -72,7 +72,7 @@ typedef enum {
   IR_STMT_REPEAT, /* counter := expr, then run body counter times */
   IR_STMT_WHILE,  /* counter := expr; run body while counter > 0 and local != 0,
                      counter decreasing by 1 at each run; body sets local */
-  IR_STMT_RETURN  /* return expr */
+  IR_STMT_RETURN  /* return expr; with field_count 1 (an Entry result, S4 U3b), fields[0] is the status */
 } IrStmtKind;
 
 struct IrStmt {
@@ -88,15 +88,24 @@ struct IrStmt {
   size_t arm_count;
 };
 
+/* S4 U3b: the result form of an entry: a scalar value, or an `Entry A`
+   value, whose RETURN gives the status too. */
+typedef enum {
+  IR_RESULT_VALUE,
+  IR_RESULT_ENTRY
+} IrResultForm;
+
 /* One exported entry. The body block ends in RETURN on each path. */
 typedef struct {
   const char *name;
   const IrScalar *params;
   size_t param_count;
   IrScalar result;
+  IrResultForm form;    /* S4 U3b */
   uint32_t local_count; /* includes the parameters */
   IrBlock body;
   uint64_t heap_bytes; /* an upper bound of the heap bytes of one call (src/bound.c) */
+  uint64_t steps;      /* an upper bound of the IR steps of one call (src/bound.c, S4 U1) */
 } IrFunc;
 
 typedef struct {

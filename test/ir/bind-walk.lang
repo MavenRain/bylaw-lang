@@ -1,11 +1,10 @@
--- A list walk inside a loop (S3 U4, ruling Q-S3-12 (a)). `bind` on a
--- run-time list walks the result of each step inside the walk of its input.
--- The heap then has no constant bound, with a `natLe` test of `n` too.
--- `langc check` accepts this file. `langc ir` and `langc build` refuse the
--- first entry with REFUSE_LOWER. This is a host limit until S4.
+-- A list walk inside a loop above IR_UNROLL_CAP (S4 U5, Q-S4-3 (a),
+-- Q-S4-U5-1 (a), Q-S4-U5-2 (a)). bindUp and bindSkip moved back to
+-- test/ir/spine.lang with `natLe n 2`. Here `natLe n 8` gives `upFrom n`
+-- 712 heap bytes and `cells = 29 > IR_UNROLL_CAP` (16), so `langc check`
+-- accepts this file while `langc ir` and `langc build` refuse with
+-- REFUSE_LOWER.
 def noNats : List Nat := nil
 -- The list 1, 2, ..., n.
 def upFrom : (n : Nat) -> List Nat := fun (n : Nat) => unfold (fun (k : Nat) => some (pair k (flagIf (natAddOk k 1) (natAdd k 1) 0))) n 1
-def bindUp : (n : Nat) -> Nat := fun (n : Nat) => flagIf (natLe n 8) (fold (fun (x : Nat) (acc : Nat) => flagIf (natAddOk x acc) (natAdd x acc) 0) 0 (bind (upFrom n) (fun (x : Nat) => cons x (cons 10 noNats)))) 0
-def bindSkip : Nat -> Nat := fun n =>
-  flagIf (natLe n 8) (fold (fun (x : Nat) (acc : Nat) => x) 0 (bind (upFrom n) (fun (x : Nat) => flagIf (natEq x 2) noNats (cons x noNats)))) 0
+def bindBig : (n : Nat) -> Nat := fun (n : Nat) => flagIf (natLe n 8) (fold (fun (x : Nat) (acc : Nat) => flagIf (natAddOk x acc) (natAdd x acc) 0) 0 (bind (upFrom n) (fun (x : Nat) => cons x (cons 10 noNats)))) 0

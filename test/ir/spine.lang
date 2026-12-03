@@ -4,8 +4,9 @@
 -- trap tests moved to test/r1/spine-trap.lang (U5: REFUSE_TRAP rows).
 -- S3 U4: each entry body sits in the true branch of a `natLe n 8` test. The
 -- allocation bound pass then gives each loop a constant count and the entry
--- a constant heap bound. bindUp and bindSkip (a list walk inside a loop)
--- moved to test/ir/bind-walk.lang (a REFUSE_LOWER row).
+-- a constant heap bound. S4 U5 (Q-S4-3 (a), Q-S4-U5-1 (a)): bindUp and
+-- bindSkip return here with `natLe n 2` (outer count 7 <= IR_UNROLL_CAP);
+-- test/ir/bind-walk.lang keeps bindBig (`natLe n 8`, count 29 > cap).
 def noNats : List Nat := nil
 -- The list 1, 2, ..., n.
 def upFrom : (n : Nat) -> List Nat := fun (n : Nat) => unfold (fun (k : Nat) => some (pair k (flagIf (natAddOk k 1) (natAdd k 1) 0))) n 1
@@ -24,3 +25,6 @@ def filterSkip : Nat -> Nat := fun n =>
   flagIf (natLe n 8) (fold (fun (x : Nat) (acc : Nat) => flagIf (natAddOk x acc) (natAdd x acc) 0) 0 (filter (fun (x : Nat) => flagIf (natEq x 3) flagNo (natLe x 5)) (upFrom n))) 0
 def stackTop : Nat -> Nat := fun n =>
   flagIf (natLe n 8) (fold 0 (fun (top : Nat) (acc : Nat) => top) (fold (fun (s : Stack) => push 5 s) (push 7 bottom) n)) 0
+def bindUp : (n : Nat) -> Nat := fun (n : Nat) => flagIf (natLe n 2) (fold (fun (x : Nat) (acc : Nat) => flagIf (natAddOk x acc) (natAdd x acc) 0) 0 (bind (upFrom n) (fun (x : Nat) => cons x (cons 10 noNats)))) 0
+def bindSkip : Nat -> Nat := fun n =>
+  flagIf (natLe n 2) (fold (fun (x : Nat) (acc : Nat) => x) 0 (bind (upFrom n) (fun (x : Nat) => flagIf (natEq x 2) noNats (cons x noNats)))) 0

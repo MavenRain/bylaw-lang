@@ -213,7 +213,7 @@ got=$(build/langc eval test/ir/lazy.lang lazy 3 2>&1) || true
 build/langc ir test/ir/lazy.lang > /dev/null || { echo "FAIL lazy.lang: ir"; fail=$((fail + 1)); }
 for want in "foldOnes 3:6" "mapUp 3:18" "filterUp 5:3" "stackSum 3:15" \
   "shortHead 5:1" "shortSum 5:3" "shortSum 2:3" "filterSkip 2:3" "filterSkip 5:12" \
-  "stackTop 0:7" "stackTop 2:5"; do
+  "stackTop 0:7" "stackTop 2:5" "bindUp 2:23" "bindUp 3:0" "bindSkip 2:1" "bindSkip 3:0"; do
   call=${want%%:*}
   status=0
   got=$(build/langc eval test/ir/spine.lang ${call% *} ${call#* } 2>"$tmp/err") || status=$?
@@ -241,11 +241,11 @@ case "$status:$first" in
   "1:langc: REFUSE_ENTRY: "*) ;;
   *) echo "FAIL entry.lang: want exit 1 and REFUSE_ENTRY, got exit $status: $first"; fail=$((fail + 1)) ;;
 esac
-# S3 U4 (T-4): an entry with no constant heap bound refuses. Each row is
+# S3 U4 (T-4) and S4 U5 (Q-S4-3 (a)): an entry with no constant heap or steps
+# bound, or a list walk in a loop above IR_UNROLL_CAP, refuses. Each row is
 # `FILE:REASON`. The file checks. `langc ir` and `langc build` refuse with
-# REFUSE_LOWER, and the message has REASON. bind-walk.lang keeps the eval
-# results of the entries that moved from spine.lang.
-for row in "bind-walk:a list walk is in a loop" "unbounded:add a natLe bound"; do
+# REFUSE_LOWER, and the message has REASON. bind-walk.lang keeps bindBig.
+for row in "bind-walk:a list walk is in a loop whose count is open or above the unroll cap" "unbounded:add a natLe bound" "steps:the steps of a call have no constant bound"; do
   f=test/ir/${row%%:*}.lang
   why=${row#*:}
   status=0
@@ -264,7 +264,7 @@ for row in "bind-walk:a list walk is in a loop" "unbounded:add a natLe bound"; d
     *) echo "FAIL $f: build: want exit 1 and REFUSE_LOWER ($why), got exit $status: $first"; fail=$((fail + 1)) ;;
   esac
 done
-for want in "bindUp 3:36" "bindSkip 5:1"; do
+for want in "bindBig 3:36"; do
   got=$(build/langc eval test/ir/bind-walk.lang ${want%%:*} 2>&1) || true
   [ "$got" = "${want#*:}" ] || { echo "FAIL bind-walk.lang ${want%%:*}: want ${want#*:}, got $got"; fail=$((fail + 1)); }
 done
@@ -348,6 +348,34 @@ echo "decode: $decodes rows checked"
 got=$(node test/run-wasm.mjs "$tmp/decode.wasm" memory@u256 18446744073709551617u 2>&1) || true
 [ "$got" = "18446744073709551617u" ] ||
   { echo "FAIL wasm decode memory: want 18446744073709551617u, got $got"; fail=$((fail + 1)); }
+# S4 U3a (Q-S4-4 (a)): the budget. Each module imports env.budget_left, type
+# () -> i64; each entry calls it after the meter code and before the heap
+# reset, and when the result is less than B (the steps of the entry in `langc
+# cost`) the call gives status 2 and B. test/run-wasm.mjs takes `--budget N`
+# (default 2^64 - 1) and prints `underfunded NEED`. For the first grid case of
+# each entry of test/ir/decode.lang: the budget B - 1 gives `underfunded B`,
+# and the budget B gives the result of the default budget (the control: not
+# empty, `underfunded`, `trap` or an error).
+underfunded=0
+build/langc cost test/ir/decode.lang >"$tmp/ucost.txt" 2>"$tmp/w.err" ||
+  { echo "FAIL underfunded: langc cost: $(head -n 1 "$tmp/w.err")"; fail=$((fail + 1)); }
+build/langc ir test/ir/decode.lang | awk -f test/grid.awk >"$tmp/ucases.txt"
+while read -r uname usteps urest; do
+  b=${usteps#steps=}
+  call=$(awk -v n="$uname" '{ m = $1; sub(/@.*/, "", m) } m == n { print; exit }' "$tmp/ucases.txt")
+  [ -n "$call" ] || { echo "FAIL underfunded $uname: no grid case"; fail=$((fail + 1)); continue; }
+  base=$(node test/run-wasm.mjs "$tmp/decode.wasm" $call 2>&1 </dev/null) || true
+  low=$(node test/run-wasm.mjs --budget $((b - 1)) "$tmp/decode.wasm" $call 2>&1 </dev/null) || true
+  at=$(node test/run-wasm.mjs --budget "$b" "$tmp/decode.wasm" $call 2>&1 </dev/null) || true
+  [ "$low" = "underfunded $b" ] ||
+    { echo "FAIL underfunded $call: budget $((b - 1)): want underfunded $b, got $low"; fail=$((fail + 1)); }
+  case "$base" in
+    "" | underfunded* | trap* | *Error*) echo "FAIL underfunded $call: the default budget gives '$base'"; fail=$((fail + 1)) ;;
+  esac
+  [ "$at" = "$base" ] || { echo "FAIL underfunded $call: budget $b: want $base, got $at"; fail=$((fail + 1)); }
+  underfunded=$((underfunded + 2))
+done <"$tmp/ucost.txt"
+echo "underfunded: $underfunded rows checked"
 # S3 U6a part c (D6, D7, c1, c2): the word parameters and results of
 # test/ir/words.lang at values off the grid (since S3 U6b part b, test/grid.awk
 # covers these entries too). A row is "NAME[@KIND] ARGS:WANT". The rows of the
@@ -401,7 +429,146 @@ for row in "aEq 0x10000000000000000000000000000000000000000 0x1:refused 1" \
   words=$((words + 1))
 done
 echo "words: $words rows checked"
+# S4 U3b: an `Entry A` result. The status of the entry is the status of the
+# call (0 ok, 1 refused, 2 underfunded, Q-S4-5), and the U3a budget test
+# stays: with B the steps of tier in `langc cost`, the budget B - 1 gives
+# `underfunded B` and the budget B gives `ok 2`.
+entrys=0
+for row in "2:ok 2" "5:refused 7" "7:underfunded 9"; do
+  got=$(node test/run-wasm.mjs "$tmp/entries.wasm" tier@entry "${row%%:*}" 2>&1 </dev/null) || true
+  [ "$got" = "${row#*:}" ] || { echo "FAIL entry status tier ${row%%:*}: want ${row#*:}, got $got"; fail=$((fail + 1)); }
+  entrys=$((entrys + 1))
+done
+eb=$(build/langc cost examples/entries.lang 2>&1 | awk '$1 == "tier" { sub(/^steps=/, "", $2); print $2 }')
+case "$eb" in
+  "" | *[!0-9]*) echo "FAIL entry status: no steps for tier in langc cost: '$eb'"; fail=$((fail + 1)) ;;
+  *)
+    low=$(node test/run-wasm.mjs --budget $((eb - 1)) "$tmp/entries.wasm" tier@entry 2 2>&1 </dev/null) || true
+    at=$(node test/run-wasm.mjs --budget "$eb" "$tmp/entries.wasm" tier@entry 2 2>&1 </dev/null) || true
+    [ "$low" = "underfunded $eb" ] || { echo "FAIL entry status: budget $((eb - 1)): want underfunded $eb, got $low"; fail=$((fail + 1)); }
+    [ "$at" = "ok 2" ] || { echo "FAIL entry status: budget $eb: want ok 2, got $at"; fail=$((fail + 1)); }
+    ;;
+esac
+entrys=$((entrys + 2))
+echo "entry status: $entrys rows checked"
+cat >"$tmp/entry-flag.lang" <<'EOF'
+def verdict : (f : Flag) -> Entry Flag := fun (f : Flag) => ok f
+EOF
+if build/langc build "$tmp/entry-flag.lang" -o "$tmp/entry-flag.wasm" &&
+   build/langc ir "$tmp/entry-flag.lang" >"$tmp/entry-flag.ir"; then
+  entry_flag=$(awk -f test/grid.awk "$tmp/entry-flag.ir" | awk 'NR == 1 { print $1 }')
+  for arg in 0 1; do
+    want=$(build/langc eval "$tmp/entry-flag.lang" verdict "$arg")
+    got=$(node test/run-wasm.mjs "$tmp/entry-flag.wasm" "$entry_flag" "$arg")
+    [ -n "$want" ] && [ "$got" = "$want" ] ||
+      { echo "FAIL Entry Flag $arg: want '$want', got '$got'"; fail=$((fail + 1)); }
+  done
+else
+  echo "FAIL Entry Flag: could not compile fixture"
+  fail=$((fail + 1))
+fi
+# S4 U4 (Q-S4-2 (a)): each entry exports the immutable i64 global `NAME$cost`
+# with the value B (the steps of `langc cost`). Every gate module (the 14
+# wasm modules and decode.lang, whose `$memory` row ran above) must match.
+cg_mods=0
+cg_entries=0
+for f in examples/*.lang test/ir/spine.lang test/ir/lazy.lang test/ir/proof-trap.lang test/ir/words.lang test/ir/decode.lang; do
+  w="$tmp/$(basename "$f" .lang).wasm"
+  build/langc cost "$f" | awk '{ sub(/^steps=/, "", $2); print $1, $2 }' >"$tmp/cwant.txt" 2>"$tmp/w.err" ||
+    { echo "FAIL cost globals $f: langc cost: $(head -n 1 "$tmp/w.err")"; fail=$((fail + 1)); continue; }
+  if ! node test/run-wasm.mjs --costs "$w" >"$tmp/cgot.txt" 2>"$tmp/w.err"; then
+    echo "FAIL cost globals $f: $(head -n 1 "$tmp/w.err")"
+    fail=$((fail + 1))
+    continue
+  fi
+  if ! cmp -s "$tmp/cwant.txt" "$tmp/cgot.txt"; then
+    echo "FAIL cost globals $f: mismatch: $(diff "$tmp/cwant.txt" "$tmp/cgot.txt" | head -n 4 | tr '\n' ' ')"
+    fail=$((fail + 1))
+  fi
+  cg_mods=$((cg_mods + 1))
+  cg_entries=$((cg_entries + $(rg -c '.' "$tmp/cwant.txt" || echo 0)))
+done
+echo "cost globals: $cg_mods modules, $cg_entries entries checked"
 rm -rf "$tmp"
+
+# S4 U1: `langc cost FILE` prints `NAME steps=S heap=H depth=D` for each
+# entry. Each file that lowers gives one line for each `func` line of
+# `langc ir`. The 3 pins are hand counts from the `langc ir` dumps.
+costs=0
+for f in test/ir/decode.lang test/ir/lazy.lang test/ir/proof-trap.lang test/ir/spine.lang test/ir/words.lang; do
+  status=0
+  lines=$(build/langc cost "$f" | rg -c '^[^ ]+ steps=[0-9]+ heap=[0-9]+ depth=1$') || status=$?
+  funcs=$(build/langc ir "$f" | rg -c '^func ')
+  if [ "$status" -ne 0 ] || [ "$lines" != "$funcs" ]; then
+    echo "FAIL $f: cost: want $funcs lines, got $lines (exit $status)"
+    fail=$((fail + 1))
+  fi
+  costs=$((costs + 1))
+done
+for row in "decode:mix steps=9 heap=0 depth=1" "decode:memory steps=3 heap=32 depth=1" "proof-trap:proofMove steps=11 heap=0 depth=1"; do
+  f=test/ir/${row%%:*}.lang
+  want=${row#*:}
+  if ! build/langc cost "$f" | rg -qxF "$want"; then
+    echo "FAIL $f: cost: want the line $want"
+    fail=$((fail + 1))
+  fi
+  costs=$((costs + 1))
+done
+echo "cost: $costs rows checked"
+
+# S4 U2: the meter. `langc build PROG -o OUT --meter` adds the mutable i64
+# global `$steps`: each entry sets it to 1 + P at its start and adds 1 before
+# each IR statement (Q-S4-U2-1 (a)). For each module of the wasm loop and each
+# grid case, the meter module gives the result of the plain module, and the
+# steps of the call are at most the steps of the entry in `langc cost`.
+mt=${TMPDIR:-/tmp}/langc-meter.$$
+mkdir -p "$mt"
+metered=0
+over=0
+for f in examples/*.lang test/ir/spine.lang test/ir/lazy.lang test/ir/proof-trap.lang test/ir/words.lang; do
+  p="$mt/plain.wasm"
+  m="$mt/meter.wasm"
+  if ! build/langc build "$f" -o "$p" 2>"$mt/m.err" || ! build/langc build "$f" -o "$m" --meter 2>>"$mt/m.err" ||
+    ! wasm-validate "$m" 2>>"$mt/m.err" || ! build/langc scan "$m" >/dev/null 2>>"$mt/m.err"; then
+    echo "FAIL meter $f: $(head -n 1 "$mt/m.err")"
+    fail=$((fail + 1))
+    continue
+  fi
+  build/langc ir "$f" | awk -f test/grid.awk >"$mt/cases.txt"
+  build/langc cost "$f" >"$mt/cost.txt"
+  awk '{ sub(/^steps=/, "", $2); print $1, $2 }' "$mt/cost.txt" >"$mt/cwant.txt"
+  if ! node test/run-wasm.mjs --costs "$m" >"$mt/cgot.txt" 2>"$mt/m.err"; then
+    echo "FAIL meter cost globals $f: $(head -n 1 "$mt/m.err")"
+    fail=$((fail + 1))
+  elif ! cmp -s "$mt/cwant.txt" "$mt/cgot.txt"; then
+    echo "FAIL meter cost globals $f: mismatch: $(diff "$mt/cwant.txt" "$mt/cgot.txt" | head -n 4 | tr '\n' ' ')"
+    fail=$((fail + 1))
+  fi
+  if ! node test/run-wasm.mjs "$p" - <"$mt/cases.txt" >"$mt/plain.txt" 2>"$mt/m.err" ||
+    ! node test/run-wasm.mjs "$m" - <"$mt/cases.txt" >"$mt/meter.txt" 2>>"$mt/m.err"; then
+    echo "FAIL meter node $f: $(head -n 1 "$mt/m.err")"
+    fail=$((fail + 1))
+    continue
+  fi
+  metered=$((metered + $(rg -c '.' "$mt/cases.txt" || echo 0)))
+  # A case is `NAME[@KIND] ARGS`; a meter line is `RESULT steps=N`; a cost line
+  # is `NAME steps=S heap=H depth=D`. No cost line counts as over the bound.
+  paste -d '|' "$mt/cases.txt" "$mt/plain.txt" "$mt/meter.txt" | awk -F '|' -v cf="$mt/cost.txt" '
+    BEGIN { while ((getline line < cf) > 0) { split(line, a, " "); sub(/^steps=/, "", a[2]); bound[a[1]] = a[2] } }
+    { name = $1; sub(/ .*/, "", name); sub(/@.*/, "", name)
+      i = index($3, " steps=")
+      got = i > 0 ? substr($3, 1, i - 1) : $3
+      n = i > 0 ? substr($3, i + 7) : ""
+      if (got != $2) print "diff " $0
+      if (n == "" || !(name in bound) || n + 0 > bound[name] + 0) print "over " $0 }' >"$mt/bad.txt"
+  diffs=$(rg -c '^diff ' "$mt/bad.txt" || echo 0)
+  overs=$(rg -c '^over ' "$mt/bad.txt" || echo 0)
+  over=$((over + overs))
+  [ "$diffs" -eq 0 ] || { echo "FAIL meter $f: $diffs results differ from the plain module, first $(rg -m 1 '^diff ' "$mt/bad.txt")"; fail=$((fail + 1)); }
+  [ "$overs" -eq 0 ] || { echo "FAIL meter $f: $overs cases over the bound, first $(rg -m 1 '^over ' "$mt/bad.txt")"; fail=$((fail + 1)); }
+done
+rm -rf "$mt"
+echo "metered: $metered cases, $over over bound"
 
 # design/DESIGN.md keeps the USER request byte-exact, so the scan skips it.
 if rg -n -g '!design/DESIGN.md' '\x{2013}|\x{2014}' . >/dev/null; then

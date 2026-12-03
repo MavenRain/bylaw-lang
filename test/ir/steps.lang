@@ -1,0 +1,6 @@
+-- A loop count with no constant bound and no allocation (S4 U1). The fold
+-- runs `n` times and allocates nothing, so the heap bound passes, but the
+-- steps of a call have no constant bound. `langc check` accepts this file.
+-- `langc ir` and `langc build` refuse the entry with REFUSE_LOWER. The fix
+-- is a `natLe` test of `n` around the body: see test/ir/lazy.lang.
+def steps : (n : Nat) -> Nat := fun (n : Nat) => fold (fun (acc : Nat) => flagIf (natAddOk acc 1) (natAdd acc 1) 0) 0 n

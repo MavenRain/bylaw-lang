@@ -3,7 +3,7 @@ def addPrice : (a : Nat) -> (b : Nat) -> Nat := fun (a : Nat) (b : Nat) => flagI
 def scale : (a k : Nat) -> Nat := fun (a k : Nat) => flagIf (natMulOk a k) (natMul a k) 0
 def discount : (a d : Nat) -> Nat := fun (a d : Nat) => natSub a d
 def cheap : (a : Nat) -> Flag := fun (a : Nat) => natLe a 100
-def square : (n : Nat) -> Nat := fun (n : Nat) => fold (fun (acc : Nat) => flagIf (natAddOk acc n) (natAdd acc n) 0) 0 n
+def square : (n : Nat) -> Nat := fun (n : Nat) => flagIf (natLe n 65536) (fold (fun (acc : Nat) => flagIf (natAddOk acc n) (natAdd acc n) 0) 0 n) 0
 def pick : (f : Flag) -> (a b : Nat) -> Nat := fun (f : Flag) (a b : Nat) => flagIf f a b
 -- Shared values: the lowering shares a value in a block. shareArms uses one value
 -- in the two arms of flagIf. shareDeep doubles the value 16 times.
@@ -14,3 +14,8 @@ def shareDeep : (u : Nat) -> Nat := fun (u : Nat) => dbl (dbl (dbl (dbl (dbl (db
 -- S2 U1a: the fit tests. flagYes when the sum or the product fits in 64 bits.
 def addOk : (a b : Nat) -> Flag := fun (a b : Nat) => natAddOk a b
 def mulOk : (a b : Nat) -> Flag := fun (a b : Nat) => natMulOk a b
+-- S4 U3b: an `Entry A` result. tier gives ok n, refused 7 or underfunded 9
+-- (the status 0, 1 or 2); wtier gives a word in an ok block.
+def tier : (n : Nat) -> Entry Nat := fun (n : Nat) =>
+  flagIf (natLe n 3) (ok n) (flagIf (natLe n 5) (refused 7) (underfunded 9))
+def wtier : (x : U256) -> Entry U256 := fun (x : U256) => ok x

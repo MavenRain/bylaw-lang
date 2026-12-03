@@ -22,7 +22,14 @@ BEGIN {
   sub(/^.*\) -> /, "", res)
   sub(/,.*$/, "", res)
   n++
-  name[n] = (res == "u256" || res == "addr") ? $2 "@" res : $2
+  # Keep the payload kind for Entry results whose display depends on it.
+  rw = res
+  sub(/^entry /, "", rw)
+  rk = (rw == "u256" || rw == "addr") ? rw : ""
+  rp = (rw != res) ? "entry" : ""
+  if (rp != "" && rw == "flag") rk = rw
+  rt = (rp != "" && rk != "") ? rp "-" rk : rp rk
+  name[n] = (rt == "") ? $2 : $2 "@" rt
   sig = $0
   sub(/^func [^ ]+ \(/, "", sig)
   sub(/\).*$/, "", sig)

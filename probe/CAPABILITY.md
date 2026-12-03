@@ -42,13 +42,17 @@ below. An answer sets the status of a former in `formers/tcc-wasm.md`.
 |---|---|---|
 | Check | `build/langc check FILE` | `ok` and exit 0 (L23; each of the 10 examples, L27-63); a refusal is exit 1 and `langc: CODE: ...` |
 | Print normal form | `build/langc eval FILE NAME [ARGS]` | the value, exit 0 (`square 7` gives 49, L67); a missing argument is `EVAL_ARGS`, exit 2 (L76-78) |
-| Build | `build/langc build FILE -o OUT [--runtime]` | a Wasm module, exit 0 (1366 bytes for `examples/entries.lang`, L92); `--runtime` gives the same bytes (L104-109) |
-| Run | `node test/run-wasm.mjs WASM NAME ARGS` | the result of the export (`square 7` gives 49, L110) |
+| Build | `build/langc build FILE -o OUT [--runtime] [--meter]` | a Wasm module, exit 0 (at 0020ab5: 1366 bytes for `examples/entries.lang`, L92; `--runtime` gives the same bytes, L104-109; since S4: `--meter` adds `$steps`, modules import `env.budget_left` and export `NAME$cost`, 2530 bytes plain for 14 entries) |
+| Run | `node test/run-wasm.mjs [--budget N] WASM NAME[@KIND] ARGS` | the result of the export (`square 7` gives 49, L110; since S4: `--budget N` tests status 2 `underfunded NEED` and `--costs WASM` checks `NAME$cost` globals) |
 
 - `build/langc ir FILE` prints the lowered functions (L80-84). `build/langc
-  abi FILE` prints one entry name on each line (L86-90).
-- No arguments: `USAGE`, exit 2; the usage lists only `check`, `eval`,
-  `ir`, `abi` and `build` (L14-22).
+  abi FILE` prints one entry name on each line (L86-90). Since S2 to S4,
+  `langc` also provides `cost` (`NAME steps=S heap=H depth=D`),
+  `obligations` and `scan`.
+- No arguments: `USAGE`, exit 2; at 0020ab5 usage listed `check`, `eval`,
+  `ir`, `abi` and `build` (L14-22), and since S4 it lists all eight
+  subcommands (`check`, `eval`, `ir`, `cost`, `abi`, `build`,
+  `obligations` and `scan`).
 - Not in this host (each `USAGE`, exit 2): `check --json` (L137), `--kit`
   (L146), `explain` (L155), `sim` (L164). There is no `run` verb.
 
@@ -83,8 +87,10 @@ L206-209) and at a depth of 2000 (`EVAL_DEPTH`, L399-401).
 - Traps are lazy: `flagIf flagYes 1 (natAdd max 1)` gives 1 (L244).
 - The eliminator is `fold` (L248). `natDiv`, `natMod` and `natRec` are
   `NAME_UNKNOWN` (L252-260).
-- On Wasm an overflow also traps (`addPrice` at the maximum, L114; `pick 2 4
-  9`, L122).
+- At 0020ab5, an overflow or bad flag trapped on Wasm (`addPrice` at the
+  maximum, L114; `pick 2 4 9`, L122). Since S2 and S3, Wasm has no trap
+  opcode: `addPrice` guards overflow, and `pick 2 4 9` returns
+  `refused 1`.
 
 ## 5. How a result leaves the host
 
@@ -103,9 +109,12 @@ time and the peak resident memory.
 | Build | 0.027 s, 2.6 MB (L375) | 0.027 s, 6.8 MB (L393) |
 | Run | eval 0.027 s, 2.2 MB, 100 (L381); node 0.052 s, 41.0 MB (L385) | eval `EVAL_DEPTH` (L399-402); node 0.08 s, 41.7 MB, 1000 (L403-406) |
 
-The chain definitions are `Nat` entries, so each is exported: the module
-grows from 1366 to 28994 bytes (L408-412). A command takes at least about
-0.023 s.
+At 0020ab5, the chain definitions are `Nat` entries, so each is exported:
+the module grows from 1366 to 28994 bytes (L408-412), and a command takes
+at least about 0.023 s. Since S4, each lowered entry also carries a
+static IR-step bound (`langc cost`, exported as `NAME$cost`, checked
+against `env.budget_left`, capped at `IR_COST_LIMIT` = 2^32, and
+measurable with `--meter`).
 
 ## 7. Parametric families
 

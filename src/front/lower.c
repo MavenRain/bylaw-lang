@@ -503,6 +503,10 @@ static void stmt_print(const IrStmt *s, FILE *out, unsigned depth) {
     return;
   case IR_STMT_RETURN:
     fputs("return ", out);
+    if (s->field_count == 1u) {
+      expr_print(s->fields[0], out, 0);
+      fputs(", ", out);
+    }
     expr_print(s->expr, out, 0);
     fputs("\n", out);
     return;
@@ -548,6 +552,28 @@ static IrScalar scalar_of(EntryKind kind) {
   return IR_SCALAR_NAT;
 }
 
+/* S4 U3b: the IR result form of an entry. */
+static IrResultForm form_of(ResultForm form) {
+  switch (form) {
+  case RESULT_VALUE:
+    return IR_RESULT_VALUE;
+  case RESULT_ENTRY:
+    return IR_RESULT_ENTRY;
+  }
+  return IR_RESULT_VALUE;
+}
+
+/* S4 U3b: the word before the result scalar of a func line. */
+static const char *form_word(IrResultForm form) {
+  switch (form) {
+  case IR_RESULT_VALUE:
+    return "";
+  case IR_RESULT_ENTRY:
+    return "entry ";
+  }
+  return "";
+}
+
 void ir_print(const IrProgram *prog, FILE *out) {
   size_t i;
   size_t k;
@@ -556,7 +582,7 @@ void ir_print(const IrProgram *prog, FILE *out) {
     fprintf(out, "func %s (", fn->name);
     for (k = 0; k < fn->param_count; k++)
       fprintf(out, "%s%s", k == 0 ? "" : ", ", scalar_word(fn->params[k]));
-    fprintf(out, ") -> %s, %u locals\n", scalar_word(fn->result), (unsigned)fn->local_count);
+    fprintf(out, ") -> %s%s, %u locals\n", form_word(fn->form), scalar_word(fn->result), (unsigned)fn->local_count);
     block_print(&fn->body, out, 1u);
   }
 }
@@ -582,9 +608,10 @@ static int elim_refused(Low *l) {
   return diag_fail(l->m->diag, "REFUSE_ELIM", l->m->def, "an elim on a run-time value has no Wasm lowering yet; use either (HOST-LIMIT)");
 }
 
-/* bylaw-lang S2 U2: an Entry value has no Wasm lowering until the S4 entry ABI. */
+/* bylaw-lang S2 U2, S4 U3b: an entry on an Entry value at run time has no
+   Wasm lowering; only the result of an entry can be an Entry value. */
 static int entry_refused(Low *l) {
-  return diag_fail(l->m->diag, "REFUSE_ENTRY", l->m->def, "an Entry value must exist at run time; the entry ABI comes in S4 (HOST-LIMIT)");
+  return diag_fail(l->m->diag, "REFUSE_ENTRY", l->m->def, "an entry on an Entry value at run time has no Wasm lowering; only the result of an entry can be an Entry value (HOST-LIMIT)");
 }
 
 /* 1 when the evaluator gave a value, else 0 after a diagnostic. */
@@ -672,10 +699,12 @@ static int lower_canon(Low *l, Buf *b, const Value *v, Operand *out) {
     return ctor_full(l, b, v, 0, 2, 1, out);
   case OP_CTOR:
     return lower_ctor(l, b, v, out);
-  case OP_OK:
+  case OP_OK: /* S4 U3b: the tag is the status of Q-S4-5 */
+    return ctor_full(l, b, v, 0, 1, 0, out);
   case OP_REFUSED:
+    return ctor_full(l, b, v, 0, 1, 1, out);
   case OP_UNDERFUNDED:
-    return entry_refused(l);
+    return ctor_full(l, b, v, 0, 1, 2, out);
   case OP_FIRST:
   case OP_SECOND:
   case OP_EITHER:
@@ -1577,6 +1606,45 @@ static int heap_bound(Low *l, IrFunc *fn) {
   return 0;
 }
 
+static int cost_bound(Low *l, IrFunc *fn) {
+  const char *why = NULL;
+  switch (ir_cost_bound(fn, IR_COST_LIMIT, &fn->steps, &why)) {
+  case IR_HEAP_BOUND_OK:
+    return 1;
+  case IR_HEAP_BOUND_NONE:
+    return diag_fail(l->m->diag, "REFUSE_LOWER", l->m->def, "the steps of a call have no constant bound: %s", why);
+  case IR_HEAP_BOUND_OOM:
+    return oom(l);
+  }
+  return 0;
+}
+
+/* S4 U3b: the RETURN of an entry. An Entry result is a block of the status
+   (word 0) and the value (word 1): RETURN takes the value as expr and the
+   status as fields[0]. */
+static IrStmt *entry_return(Low *l, ResultForm form, const IrExpr *w) {
+  const IrExpr **status;
+  IrStmt *s;
+  switch (form) {
+  case RESULT_VALUE:
+    return stmt_expr(l, IR_STMT_RETURN, w);
+  case RESULT_ENTRY:
+    status = arena_alloc(l->m->arena, sizeof *status);
+    if (status == NULL) {
+      (void)oom(l);
+      return NULL;
+    }
+    status[0] = ex_load(l, w, 0);
+    s = status[0] == NULL ? NULL : stmt_expr(l, IR_STMT_RETURN, ex_load(l, w, 1));
+    if (s != NULL) {
+      s->fields = status;
+      s->field_count = 1;
+    }
+    return s;
+  }
+  return NULL;
+}
+
 static int lower_entry(Machine *m, uint32_t index, const Entry *e, IrFunc *fn) {
   Low l;
   Buf body = buf_under(NULL);
@@ -1598,15 +1666,16 @@ static int lower_entry(Machine *m, uint32_t index, const Entry *e, IrFunc *fn) {
     x = fresh(&l, operand(ex_local(&l, k)));
     v = x == NULL ? NULL : apply_value(m, v, x);
   }
-  if (!got(&l, v) || !lower(&l, &body, v, &r) || !emit(&l, &body, stmt_expr(&l, IR_STMT_RETURN, r.w)))
+  if (!got(&l, v) || !lower(&l, &body, v, &r) || !emit(&l, &body, entry_return(&l, e->result_form, r.w)))
     return 0;
   fn->name = m->defs[index].name;
   fn->params = params;
   fn->param_count = e->param_count;
   fn->result = scalar_of(e->result_kind);
+  fn->form = form_of(e->result_form);
   fn->local_count = l.local_count;
   fn->body = block_of(&body);
-  return heap_bound(&l, fn);
+  return heap_bound(&l, fn) && cost_bound(&l, fn);
 }
 
 int lower_program(Machine *m, IrProgram *prog) {

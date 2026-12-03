@@ -13,10 +13,12 @@
    one walk of its body. `cells` (the fuel of a list walk) is the heap bytes
    in use divided by 24.
 
-   The pass refuses an entry when a loop that allocates has no constant
-   count, when a list walk is in a loop (the heap bytes of one run of the
-   outer loop are then not the same for each run), and when the bound is
-   larger than the limit. */
+   S4 U5 (Q-S4-3 (a), Q-S4-U5-2 (a)): a loop whose body holds `cells` and
+   whose count is at most `IR_UNROLL_CAP` (within `IR_UNROLL_WORK` total
+   iterations per pass) is unrolled K times so each run gets its own `cells`
+   bound. The pass refuses an entry when a loop that allocates has no
+   constant count, when a list walk is in a loop whose count is open or
+   above the unroll cap, and when the bound is larger than the limit. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +28,7 @@
 #define TOP UINT64_MAX /* no bound */
 #define WORD_BYTES 8u
 #define CELL_BYTES 24u /* a cons block: the tag and 2 fields */
+#define IR_UNROLL_WORK ((uint64_t)1024) /* S4 U5: total unrolled iterations per pass */
 
 /* In rank sequence: `refuse` keeps the reason of the highest rank. */
 typedef enum {
@@ -40,12 +43,15 @@ typedef struct {
   uint64_t *limit; /* limit[t]: see fact */
   uint32_t *fact;  /* fact[t] = x + 1: when local t is not 0, local x <= limit[t]; 0 = no record */
   uint64_t heap;   /* an upper bound of the heap bytes in use */
+  uint64_t steps;  /* S4 U1: an upper bound of the IR statements run */
 } State;
 
 typedef struct {
   uint32_t locals;
   int oom;
   Why why;
+  int open_steps;   /* S4 U1: a loop with steps has no constant count */
+  uint64_t unrolls; /* S4 U5: total unrolled iterations in this pass */
 } Pass;
 
 /* The write sites of a loop body. */
@@ -72,7 +78,7 @@ static const char *why_text(Why why) {
     case WHY_COUNT:
       return "a loop that allocates has no constant count; add a natLe bound";
     case WHY_WALK:
-      return "a list walk is in a loop (this host gives a bound only to a walk outside each loop)";
+      return "a list walk is in a loop whose count is open or above the unroll cap; add a smaller natLe bound";
   }
   return "";
 }
@@ -88,6 +94,7 @@ static int state_new(Pass *p, State *s) {
   s->limit = calloc(n, sizeof *s->limit);
   s->fact = calloc(n, sizeof *s->fact);
   s->heap = 0;
+  s->steps = 0;
   if (s->bound == NULL || s->limit == NULL || s->fact == NULL) p->oom = 1;
   return !p->oom;
 }
@@ -104,6 +111,7 @@ static void state_set(const Pass *p, State *to, const State *from) {
   memcpy(to->limit, from->limit, n * sizeof *to->limit);
   memcpy(to->fact, from->fact, n * sizeof *to->fact);
   to->heap = from->heap;
+  to->steps = from->steps;
 }
 
 static int state_copy(Pass *p, State *to, const State *from) {
@@ -221,6 +229,7 @@ static void join(const Pass *p, State *s, const State *other) {
     if (s->fact[t] != other->fact[t]) s->fact[t] = 0;
   }
   s->heap = larger(s->heap, other->heap);
+  s->steps = larger(s->steps, other->steps);
 }
 
 static int is_step(const IrStmt *st) {
@@ -322,6 +331,7 @@ static void walk_switch(Pass *p, State *s, const IrStmt *st, unsigned loops) {
    body and after the loop. */
 static void run_loop(Pass *p, State *s, const IrStmt *st, unsigned loops, uint64_t runs, Writes *w, State *body) {
   uint64_t base = s->heap;
+  uint64_t base_steps = s->steps;
   uint32_t x;
   collect(w, &st->body, 0);
   for (x = 0; x < p->locals; x++) {
@@ -337,23 +347,99 @@ static void run_loop(Pass *p, State *s, const IrStmt *st, unsigned loops, uint64
   }
   if (runs == TOP && body->heap > base) (void)refuse(p, WHY_COUNT);
   s->heap = sat_add(base, sat_mul(runs, body->heap - base));
+  if (runs == TOP && body->steps > base_steps) p->open_steps = 1;
+  s->steps = sat_add(base_steps, sat_mul(runs, body->steps - base_steps));
+}
+
+static int expr_has_cells(const IrExpr *e) {
+  switch (e->kind) {
+    case IR_EXPR_CONST:
+    case IR_EXPR_LOCAL:
+      return 0;
+    case IR_EXPR_BINARY:
+      return expr_has_cells(e->left) || expr_has_cells(e->right);
+    case IR_EXPR_LOAD:
+      return expr_has_cells(e->left);
+    case IR_EXPR_CELLS:
+      return 1;
+  }
+  return 0;
+}
+
+static int block_has_cells(const IrBlock *b);
+
+static int stmt_has_cells(const IrStmt *st) {
+  size_t k;
+  switch (st->kind) {
+    case IR_STMT_SET:
+      return expr_has_cells(st->expr);
+    case IR_STMT_ALLOC:
+      for (k = 0; k < st->field_count; k++) {
+        if (expr_has_cells(st->fields[k])) return 1;
+      }
+      return 0;
+    case IR_STMT_IF:
+      return expr_has_cells(st->expr) || block_has_cells(&st->body) || block_has_cells(&st->otherwise);
+    case IR_STMT_SWITCH:
+      if (expr_has_cells(st->expr)) return 1;
+      for (k = 0; k < st->arm_count; k++) {
+        if (block_has_cells(&st->arms[k])) return 1;
+      }
+      return 0;
+    case IR_STMT_REPEAT:
+    case IR_STMT_WHILE:
+      return expr_has_cells(st->expr) || block_has_cells(&st->body);
+    case IR_STMT_RETURN:
+      for (k = 0; k < st->field_count; k++) {
+        if (expr_has_cells(st->fields[k])) return 1;
+      }
+      return expr_has_cells(st->expr);
+  }
+  return 0;
+}
+
+static int block_has_cells(const IrBlock *b) {
+  size_t i;
+  for (i = 0; i < b->count; i++) {
+    if (stmt_has_cells(b->items[i])) return 1;
+  }
+  return 0;
+}
+
+/* S4 U5 (Q-S4-3 (a)): walk a loop that holds `cells` K times (`runs <= cap`)
+   so each run gets the `cells` bound of the heap at that run. After each run,
+   join with the prior state because the loop can stop after 0 .. K runs. */
+static void unroll_loop(Pass *p, State *s, const IrStmt *st, unsigned loops, uint64_t runs, State *iter) {
+  uint64_t i;
+  for (i = 0; i < runs && !p->oom; i++) {
+    state_set(p, iter, s);
+    walk_block(p, iter, &st->body, loops);
+    join(p, s, iter);
+  }
 }
 
 /* REPEAT and WHILE: `runs` is the bound of the count at the loop start. */
 static void walk_loop(Pass *p, State *s, const IrStmt *st, unsigned loops) {
   uint64_t runs = expr_bound(p, s, st->expr, loops);
-  Writes w;
+  int unroll = loops == 0 && runs <= IR_UNROLL_CAP && block_has_cells(&st->body) && p->unrolls <= IR_UNROLL_WORK - runs;
   State body;
-  int ready = writes_new(p, &w);
-  ready = state_new(p, &body) && ready;
+  int ready = state_new(p, &body);
   forget(p, s, st->counter);
   s->bound[st->counter] = runs;
-  if (ready) run_loop(p, s, st, loops, runs, &w, &body);
-  writes_free(&w);
+  if (unroll) {
+    p->unrolls += runs;
+    if (ready) unroll_loop(p, s, st, loops, runs, &body);
+  } else {
+    Writes w;
+    int wready = writes_new(p, &w);
+    if (ready && wready) run_loop(p, s, st, loops, runs, &w, &body);
+    writes_free(&w);
+  }
   state_free(&body);
 }
 
 static void walk_stmt(Pass *p, State *s, const IrStmt *st, unsigned loops) {
+  s->steps = sat_add(s->steps, 1); /* S4 U1: each statement costs 1 */
   switch (st->kind) {
     case IR_STMT_SET:
       set_local(p, s, st->local, st->expr, loops);
@@ -410,7 +496,7 @@ static uint64_t param_bytes(IrScalar kind) {
 }
 
 IrHeapBound ir_heap_bound(const IrFunc *fn, uint64_t limit, uint64_t *bytes, const char **why) {
-  Pass p = {fn->local_count, 0, WHY_NONE};
+  Pass p = {fn->local_count, 0, WHY_NONE, 0, 0};
   State s;
   size_t k;
   if (state_new(&p, &s)) {
@@ -424,4 +510,33 @@ IrHeapBound ir_heap_bound(const IrFunc *fn, uint64_t limit, uint64_t *bytes, con
   state_free(&s);
   if (p.oom) return IR_HEAP_BOUND_OOM;
   return p.why == WHY_NONE ? IR_HEAP_BOUND_OK : IR_HEAP_BOUND_NONE;
+}
+
+static const char *steps_why(int open, int over) {
+  if (open) return "a loop has no constant count; add a natLe bound";
+  return over ? "the bound is larger than the steps limit of the host; make the natLe bound smaller" : "";
+}
+
+/* S4 U1 (Q-S4-1 (a)): a constant upper bound of the IR steps of one call,
+   from the walk of the heap bound. The prologue costs 1, plus 1 for each
+   parameter. A statement costs 1; an IF or a SWITCH adds its larger arm; a
+   loop adds the bound of its count times the steps of one walk of its body.
+   This is the unit of the meter (PLAN row U2): 1 before each statement that
+   `emit_block` of src/wasm.c walks. */
+IrHeapBound ir_cost_bound(const IrFunc *fn, uint64_t limit, uint64_t *steps, const char **why) {
+  Pass p = {fn->local_count, 0, WHY_NONE, 0, 0};
+  State s;
+  size_t k;
+  int over;
+  if (state_new(&p, &s)) {
+    s.steps = sat_add(1u, (uint64_t)fn->param_count);
+    for (k = 0; k < fn->param_count; k++) s.bound[k] = param_bound(fn->params[k]);
+    walk_block(&p, &s, &fn->body, 0);
+  }
+  over = s.steps > limit;
+  *steps = s.steps;
+  *why = steps_why(p.open_steps, over);
+  state_free(&s);
+  if (p.oom) return IR_HEAP_BOUND_OOM;
+  return (p.open_steps || over) ? IR_HEAP_BOUND_NONE : IR_HEAP_BOUND_OK;
 }

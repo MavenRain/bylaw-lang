@@ -9,8 +9,9 @@
 #include "ir.h"
 
 typedef enum {
-  TARGET_PART_MAIN,   /* Wasm: the module bytes. EVM: creation code, hex. */
-  TARGET_PART_RUNTIME /* Wasm: the module bytes. EVM: runtime code, hex. */
+  TARGET_PART_MAIN,    /* Wasm: the module bytes. EVM: creation code, hex. */
+  TARGET_PART_RUNTIME, /* Wasm: the module bytes. EVM: runtime code, hex. */
+  TARGET_PART_METER    /* Wasm: the module bytes with the meter (S4 U2). */
 } TargetPart;
 
 extern const char target_name[];

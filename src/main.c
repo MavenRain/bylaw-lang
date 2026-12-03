@@ -17,7 +17,8 @@ typedef enum {
   CMD_ABI,
   CMD_BUILD,
   CMD_OBLIGATIONS,
-  CMD_SCAN
+  CMD_SCAN,
+  CMD_COST
 } Command;
 
 typedef struct {
@@ -28,7 +29,15 @@ typedef struct {
   int arg_count;
   const char *out_path;
   int runtime;
+  int meter; /* S4 U2 (D1): `--meter` */
 } Options;
+
+/* S4 U2 (D1): `--meter` selects the meter part; with `--runtime` too, the meter
+   part wins (for Wasm the two plain parts are the same bytes). */
+static TargetPart build_part(const Options *opt) {
+  TargetPart plain = opt->runtime ? TARGET_PART_RUNTIME : TARGET_PART_MAIN;
+  return opt->meter ? TARGET_PART_METER : plain;
+}
 
 static const struct {
   const char *word;
@@ -41,14 +50,23 @@ static const struct {
   {"build", CMD_BUILD},
   {"obligations", CMD_OBLIGATIONS},
   {"scan", CMD_SCAN},
+  {"cost", CMD_COST},
 };
+
+/* S4 U1 (Q-S4-2 (a)): `NAME steps=S heap=H depth=D`. The IR has no call
+   statement, so the call depth of each entry is 1 (PLAN T-9). */
+static void cost_line(const IrFunc *fn, FILE *out) {
+  fprintf(out, "%s steps=%llu heap=%llu depth=1\n", fn->name, (unsigned long long)fn->steps,
+          (unsigned long long)fn->heap_bytes);
+}
 
 static int usage(FILE *err) {
   fputs("usage: langc check PROG\n"
         "       langc eval PROG NAME [ARGS...]\n"
         "       langc ir PROG\n"
+        "       langc cost PROG\n"
         "       langc abi PROG\n"
-        "       langc build PROG -o OUT [--runtime]\n"
+        "       langc build PROG -o OUT [--runtime] [--meter]\n"
         "       langc obligations PROG\n"
         "       langc scan MODULE.wasm\n", err);
   return 2;
@@ -68,9 +86,12 @@ static int parse_build_options(int argc, char **argv, Options *opt, Diag *diag) 
   for (int i = 3; i < argc; i++) {
     int is_out = strcmp(argv[i], "-o") == 0 && i + 1 < argc;
     int is_runtime = strcmp(argv[i], "--runtime") == 0;
-    if (!is_out && !is_runtime) return diag_fail(diag, "USAGE", NULL, "unknown build argument '%s'", argv[i]);
+    int is_meter = strcmp(argv[i], "--meter") == 0;
+    if (!is_out && !is_runtime && !is_meter)
+      return diag_fail(diag, "USAGE", NULL, "unknown build argument '%s'", argv[i]);
     opt->out_path = is_out ? argv[i + 1] : opt->out_path;
     opt->runtime |= is_runtime;
+    opt->meter |= is_meter;
     i += is_out;
   }
   return opt->out_path != NULL ? 1 : diag_fail(diag, "USAGE", NULL, "build needs -o OUT");
@@ -85,6 +106,7 @@ static int parse_options(int argc, char **argv, Options *opt, Diag *diag) {
   switch (opt->command) {
     case CMD_CHECK:
     case CMD_IR:
+    case CMD_COST:
     case CMD_ABI:
     case CMD_OBLIGATIONS:
     case CMD_SCAN:
@@ -127,6 +149,9 @@ static int run_target(const Options *opt, Machine *machine, Diag *diag) {
     case CMD_IR:
       ir_print(&prog, stdout);
       return 0;
+    case CMD_COST:
+      for (i = 0; i < prog.func_count; i++) cost_line(&prog.funcs[i], stdout);
+      return 0;
     case CMD_ABI:
       for (i = 0; i < prog.func_count && ok; i++) ok = target_abi_line(&prog.funcs[i], stdout, stderr);
       return ok ? 0 : 1;
@@ -139,7 +164,7 @@ static int run_target(const Options *opt, Machine *machine, Diag *diag) {
   }
   out = fopen(opt->out_path, "wb");
   if (out == NULL) return diag_fail(diag, "IO", NULL, "cannot write '%s'", opt->out_path) + 1;
-  ok = target_write(&prog, opt->runtime ? TARGET_PART_RUNTIME : TARGET_PART_MAIN, out, stderr);
+  ok = target_write(&prog, build_part(opt), out, stderr);
   return fclose(out) == 0 && ok ? 0 : 1;
 }
 
@@ -164,6 +189,7 @@ static int run(const Options *opt, Arena *arena, Diag *diag) {
     case CMD_EVAL:
       return eval_command(&machine, opt->entry, opt->args, opt->arg_count, stdout, stderr);
     case CMD_IR:
+    case CMD_COST:
     case CMD_ABI:
     case CMD_BUILD:
     case CMD_SCAN:

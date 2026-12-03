@@ -110,7 +110,7 @@ The types of restrict-lang `SPEC.md` section 5 and its host table that
 | `R.Dec P` | A decided rule (rules) | `Sum P (P -> Empty)`. Probe-forced (restrict-lang). |
 | `R` | The conjunction of the rules of one `rules` declaration (rules) | `rules R S M T := r1 \| ... \| rk` gives `R : S -> Env -> M -> Type 0`, the right-nested `Prod` of `R.rule.ri.holds`. |
 | `G1` | A point of the BN254 group G1 (credentials) | A base type (S2 U3): only `g1Of : U256 -> U256 -> Option G1` (it checks the curve), `g1Gen`, `ecAdd`, `ecMul` and `zkHpAt` make one; `g1X` and `g1Y` give the coordinates. A ring is `List G1`; a signature is `List U256`. Prints `pair X Y` (it keeps the pair-of-words value, as `Flag` keeps its Nat value). |
-| Entry result | The result of an entry (base types) | The built-in `Entry A` (S2 U2, Q-S2-3) with the constructors `ok A`, `refused Nat` and `underfunded Nat`. A hook returns `Entry (Prod State (List Out))`. `refused 1`: the hook may not run (a guard fails). `refused 2`: an amount does not fit (the false branch of a fit test). Only the S4 prologue makes `underfunded`. |
+| Entry result | The result of an entry (base types) | The built-in `Entry A` (S2 U2, Q-S2-3) with the constructors `ok A`, `refused Nat` and `underfunded Nat`. A hook returns `Entry (Prod State (List Out))`. `refused 1`: the hook may not run (a guard fails). `refused 2`: an amount does not fit (the false branch of a fit test). Both the S4 `env.budget_left` prologue and the `underfunded` constructor of an `Entry A` entry return status 2 (S4 U3a, U3b, Q-S4-5 (a)). |
 
 ## 6. Core operations
 
@@ -162,18 +162,36 @@ precompile calls. Eval computes the curve operations in C (U6).
 S1 does not change the target. The tcc-wasm module today
 (`docs/host/README.md`, entries and layout):
 
-- An entry is a top-level definition of type `Nat`, `Flag`, `U256` or
-  `Addr`, or a first order function from arguments of these types to a
-  result of these types. It is exported by its name. A `Nat` or `Flag`
-  parameter is an i64; a `U256` or `Addr` parameter is four i64
+- An entry is a top-level definition of type `A` or `Entry A`, or a
+  first order function from arguments of type `Nat`, `Flag`, `U256` or
+  `Addr` to `A` or `Entry A` (where `A` is `Nat`, `Flag`, `U256` or
+  `Addr`; S4 U3b, Q-S4-5 (a)). It is exported by its name. A `Nat` or
+  `Flag` parameter is an i64; a `U256` or `Addr` parameter is four i64
   parameters, limb 0 first (O8, Q-S3-14). Each entry has two i64
   results, the status and the value (Q-S3-13); a word result is a
   pointer into the exported memory, good until the next call.
 - Compilation is partial evaluation of each entry body. Types and
   universes erase. Proofs erase, with no trap flag (S3).
-- One fixed memory with no `memory.grow`, and one heap pointer global. The
-  memory export is `memory`, or `$memory` if an entry is named `memory`.
-  A heap block is a tag, then one word for each field.
+- The module imports `env.budget_left` of type `() -> i64` as function 0;
+  function 1 is the internal allocator, and function `2 + K` is entry K
+  (S4 U3a). Before resetting the heap and guarding parameters, each
+  entry calls `env.budget_left`; if the result is less than its IR-step
+  bound B, it returns `(2, B)` (`Underfunded B`).
+- One fixed memory with no `memory.grow`, exported as `memory` (or
+  `$memory` if an entry is named `memory`). Global 0 is the mutable i64
+  heap pointer. With `langc build PROG -o OUT --meter`, global 1 is the
+  exported mutable i64 step counter `$steps` (Q-S4-1 (a), S4 U2); plain
+  builds omit global 1 and meter code. Global `1 + meter + K` is the
+  exported immutable i64 cost bound `NAME$cost` for entry K (value B; a
+  source name cannot contain `$`; Q-S4-2 (a), S4 U4). `langc cost FILE`
+  prints `NAME steps=S heap=H depth=D` for each entry (S4 U1).
+- Each entry must have a constant heap bound (at most `IR_HEAP_LIMIT` =
+  2^30 bytes) and a constant IR-step bound (at most `IR_COST_LIMIT` =
+  2^32 steps), else lowering refuses with `REFUSE_LOWER`. A loop
+  containing a list walk (`cells`, such as `bind` on a run-time list)
+  unrolls up to `IR_UNROLL_CAP = 16` iterations (`IR_UNROLL_WORK =
+  1024` per pass; Q-S4-3 (a), S4 U5). A heap block is a tag, then one
+  word for each field.
 
 An instance is a top-level definition whose type is a data type (F14).
 
@@ -185,11 +203,12 @@ An instance is a top-level definition whose type is a data type (F14).
 | `U256` | four i64 limbs (O8, slice S3) |
 | `Addr` | four i64 limbs, as `U256` (slice S3) |
 | `Map K V` | open (`REFUSE_MAP`) |
-| Entry result | two i64 results, the status and the value: 0 `ok`, 1 `refused` (slice S3); 2 `Underfunded` (slice S4) |
+| Entry result | two i64 results, the status and the value: 0 `ok` (value, or pointer for `U256` or `Addr`), 1 `refused` (1-based bad argument position, or `refused c` from `Entry A`), 2 `underfunded` (required IR steps B from `env.budget_left`, or `underfunded n` from `Entry A`; S3, S4) |
 
 Lowering refuses the G1, `hash`, EC and zk operations with `REFUSE_WORD`
-until S6 (Q-S3-15 (a)), a run-time map with `REFUSE_MAP` and an `elim`
-on a run-time value with `REFUSE_ELIM` (HOST-LIMIT).
+until S6 (Q-S3-15 (a)), a run-time map with `REFUSE_MAP`, an `elim` on a
+run-time value with `REFUSE_ELIM` and a non-result `Entry` value at run
+time with `REFUSE_ENTRY` (HOST-LIMIT; S4 U3b, Q-S4-5 (a)).
 
 The exports of `docs/PLAN.md` section 5 come in S5 and S6.
 
@@ -210,7 +229,10 @@ The checks on the output (`test/gate.sh`): each module passes
 `wasm-validate` and `wasm-objdump -x`; the differential grid compares the
 Wasm result with `langc eval` on each case and must give 0 mismatches.
 There is no axiom report, because a program cannot declare an axiom (R2).
-S3 adds the opcode scan of `docs/PLAN.md` section 2.
+S3 adds the opcode scan of `docs/PLAN.md` section 2. S4 adds the `langc
+cost` bound checks, the `NAME$cost` ABI global checks, the
+`env.budget_left` underfunded rows, the `Entry A` status rows and the
+`--meter` bound check (0 cases over bound).
 
 ## 9. Open items
 
@@ -221,8 +243,10 @@ plan has the USER answers verbatim.
   operation; the checker discharges a no-overflow obligation, or the
   program proves it; the fix hint names the missing bound (Q-S1-1 (a)).
   Slice S2.
-- O2. The cost unit of the bound. RULED 2026-11-23 (USER): one unit for
-  each Wasm instruction executed (Q-S1-2 (a)). Slice S4.
+- O2. The cost unit of the bound. RULED 2026-12-01 (USER, Q-S4-1 (a),
+  superseding Q-S1-2 (a)): the IR step (each IR statement executed plus
+  the prologue constant, 1 plus 1 for each parameter). Done in S4
+  (`langc cost`, `--meter`, `NAME$cost`, `env.budget_left`).
 - O3. The floor on t. RULED 2026-11-23 (USER): t > n / 2 (Q-S1-3 (a)).
   Slice S5.
 - O4. What `amend` can change. RULED 2026-11-23 (USER): the rule sets

@@ -16,12 +16,21 @@ typedef enum {
   ENTRY_ADDR
 } EntryKind;
 
+/* S4 U3b: the result form of an entry: a value, or an `Entry A` value (the
+   status 0 ok, 1 refused or 2 underfunded, Q-S4-5). */
+typedef enum {
+  RESULT_VALUE,
+  RESULT_ENTRY
+} ResultForm;
+
 /* An entry: a program definition of type Nat, Flag, U256 or Addr, or a
-   function of such arguments to such a result. */
+   function of such arguments to such a result. S4 U3b: the result can also
+   be `Entry A` with A such a type. */
 typedef struct {
   uint32_t param_count;
   EntryKind param_kind[ENTRY_PARAMS_MAX];
   EntryKind result_kind;
+  ResultForm result_form;
 } Entry;
 
 /* Checks the domain declarations, then the program, into M. Returns 1, or 0

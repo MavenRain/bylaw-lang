@@ -2166,6 +2166,10 @@ int entry_of(Machine *m, const Value *type, Entry *out) {
     t = closure_apply(m, t, val_var(m, out->param_count));
     out->param_count++;
   }
+  if (t != NULL && val_is(t, OP_ENTRY)) {
+    out->result_form = RESULT_ENTRY;
+    return entry_kind(t->args[0], &out->result_kind);
+  }
   return entry_kind(t, &out->result_kind);
 }
 
@@ -2303,7 +2307,7 @@ int eval_command(Machine *m, const char *name, char *const *args, int arg_count,
   }
   if (v == NULL)
     return strcmp(m->diag->code != NULL ? m->diag->code : "", "EVAL_ARGS") == 0 ? 2 : 1;
-  return kind_is_word(entry.result_kind) ? print_normal(m, name, v, out) : print_result(m, name, v, out, err);
+  return (entry.result_form == RESULT_ENTRY || kind_is_word(entry.result_kind)) ? print_normal(m, name, v, out) : print_result(m, name, v, out, err);
 }
 
 /* bylaw-lang S2 U1b: the interval pass (bylaw-lang-work/s2/u1/DESIGN.md

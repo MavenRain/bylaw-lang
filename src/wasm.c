@@ -1,13 +1,26 @@
 /* The Wasm back end. It writes a Wasm 1.0 (MVP) binary module directly.
 
-   Module layout:
-   - Function 0 is the internal allocator `alloc (bytes : i32) -> i64`. It
+   Module layout (function I has the type I):
+   - S4 U3a: function 0 is the import `env.budget_left`, type () -> i64: the
+     steps that the host permits for the call.
+   - Function 1 is the internal allocator `alloc (bytes : i32) -> i64`. It
      bumps the mutable i64 global 0 (the heap pointer) over memory 0. Each
      block fits: the memory holds the largest heap bound of the entries (the
      allocation bound pass, src/bound.c). The memory does not grow.
-   - Function 1 + K is IR entry K, exported as its name. Each entry resets the
-     heap pointer to 0 and returns a status and value. Invalid Flag and Addr
-     arguments receive a typed refusal.
+   - Function 2 + K is IR entry K, exported as its name. Each entry calls
+     budget_left: when the result is less than B, the steps of the entry in
+     `langc cost`, the call returns status 2 and the value B (`Underfunded B`,
+     Q-S3-13). Else it resets the heap pointer to 0 and returns a status and
+     value. Invalid Flag and Addr arguments receive a typed refusal.
+   - S4 U2: a module built with `--meter` (the part TARGET_PART_METER) has
+     the mutable i64 global 1, exported as `$steps`. Each entry sets it to
+     1 + P (P parameters) before the heap reset and adds 1 before each IR
+     statement, so after a call it holds the steps of that call, at most the
+     steps of `langc cost` (Q-S4-U2-1 (a)). Without `--meter` the module has
+     neither global 1 nor the meter code.
+   - S4 U4 (Q-S4-2 (a)): global 1 + meter + K is an immutable i64 global with
+     the value B (the steps of entry K in `langc cost`), exported as
+     `NAME$cost`. A source name cannot contain `$`.
    - A word is 8 bytes. Word K of the block at address A is at A + 8K.
 
    Each entry has three i64 scratch locals after the IR locals: S and S + 1
@@ -69,6 +82,7 @@ enum {
 
 enum {
   SECTION_TYPE = 1,
+  SECTION_IMPORT = 2,
   SECTION_FUNCTION = 3,
   SECTION_MEMORY = 5,
   SECTION_GLOBAL = 6,
@@ -76,19 +90,24 @@ enum {
   SECTION_CODE = 10
 };
 
+/* S4 U3a: the function indices (the import first). */
+enum { FUNC_BUDGET = 0, FUNC_ALLOC = 1, FUNC_ENTRY = 2 };
+
 /* A byte sink. With out == NULL it only counts. */
 typedef struct {
   FILE *out;
   size_t count;
   FILE *err;
   uint32_t base; /* S3 U6a part c (D6): the Wasm local of IR local 0 */
+  uint32_t meter; /* S4 U2 (D2): 1 for the part TARGET_PART_METER, else 0 */
 } Sink;
 
 typedef int (*Part)(Sink *s, const void *arg);
 
 /* The first result of each entry is the status (Q-S3-13). The second result
-   is the value of the entry (WASM_OK) or the refusal code (WASM_REFUSED). */
-enum { WASM_OK = 0, WASM_REFUSED = 1 };
+   is the value of the entry (WASM_OK), the refusal code (WASM_REFUSED) or
+   the steps that the call needs (WASM_UNDERFUNDED, S4 U3a). */
+enum { WASM_OK = 0, WASM_REFUSED = 1, WASM_UNDERFUNDED = 2 };
 
 const char target_name[] = "wasm";
 
@@ -121,9 +140,23 @@ static int put_name(Sink *s, const char *name) {
   return ok;
 }
 
+/* S4 U4 (Q-S4-2 (a)): writes `NAME$cost` without a temporary buffer. */
+static int put_cost_name(Sink *s, const char *name) {
+  static const char suffix[] = "$cost";
+  size_t i;
+  size_t len = strlen(name);
+  size_t slen = sizeof suffix - 1u;
+  int ok = put_uleb(s, len + slen);
+  for (i = 0; i < len && ok; i++) ok = put_byte(s, (unsigned char)name[i]);
+  for (i = 0; i < slen && ok; i++) ok = put_byte(s, (unsigned char)suffix[i]);
+  return ok;
+}
+
 /* Writes the byte size of PART, then PART. */
 static int sized(Sink *s, Part part, const void *arg) {
-  Sink count = {NULL, 0, s->err, 0};
+  /* S4 U2 (D2): the counting sink copies the meter flag, so the size pass and
+     the write pass give the same bytes. */
+  Sink count = {NULL, 0, s->err, 0, s->meter};
   return part(&count, arg) && put_uleb(s, count.count) && part(s, arg);
 }
 
@@ -250,7 +283,7 @@ static int emit_block(Sink *s, const IrBlock *b, uint32_t t, unsigned depth);
 /* local := alloc(8 * n); word k := fields[k]. The address waits in T + 2. */
 static int emit_alloc(Sink *s, const IrStmt *st, uint32_t t, unsigned depth) {
   size_t k;
-  int ok = i32_const(s, 8u * (uint64_t)st->field_count) && op2(s, OP_CALL, 0) && op2(s, OP_LOCAL_SET, t + 2u);
+  int ok = i32_const(s, 8u * (uint64_t)st->field_count) && op2(s, OP_CALL, FUNC_ALLOC) && op2(s, OP_LOCAL_SET, t + 2u);
   for (k = 0; k < st->field_count && ok; k++) {
     ok = op2(s, OP_LOCAL_GET, t + 2u) && put_byte(s, OP_I32_WRAP_I64) && emit_expr(s, st->fields[k], t, depth + 1u) &&
          memarg(s, OP_I64_STORE, (uint32_t)k);
@@ -308,16 +341,26 @@ static int emit_stmt(Sink *s, const IrStmt *st, uint32_t t, unsigned depth) {
       return emit_loop(s, st, 0, t, depth);
     case IR_STMT_WHILE:
       return emit_loop(s, st, 1, t, depth);
-    case IR_STMT_RETURN: /* the two results: the status, then the value */
-      return i64_const(s, WASM_OK) && emit_expr(s, st->expr, t, depth + 1u) && put_byte(s, OP_RETURN);
+    case IR_STMT_RETURN:
+      /* the two results: the status, then the value; S4 U3b: an Entry
+         result gives the status as fields[0] */
+      return (st->field_count == 0u ? i64_const(s, WASM_OK) : emit_expr(s, st->fields[0], t, depth)) &&
+             emit_expr(s, st->expr, t, depth + 1u) && put_byte(s, OP_RETURN);
   }
   return 0;
 }
 
+/* S4 U2 (D5): $steps := $steps + N (global 1). i64.add wraps: no trap (R1). */
+static int meter_add(Sink *s, uint64_t n) {
+  return op2(s, OP_GLOBAL_GET, 1) && i64_const(s, n) && put_byte(s, OP_I64_ADD) && op2(s, OP_GLOBAL_SET, 1);
+}
+
+/* S4 U2 (D5): with the meter, 1 before each statement (the unit of U1 D2). */
 static int emit_block(Sink *s, const IrBlock *b, uint32_t t, unsigned depth) {
   size_t i;
   int ok = depth <= WASM_DEPTH_MAX || deep(s);
-  for (i = 0; i < b->count && ok; i++) ok = emit_stmt(s, b->items[i], t, depth + 1u);
+  for (i = 0; i < b->count && ok; i++)
+    ok = (s->meter == 0u || meter_add(s, 1)) && emit_stmt(s, b->items[i], t, depth + 1u);
   return ok;
 }
 
@@ -380,11 +423,20 @@ static int param_guard(Sink *s, IrScalar kind, uint32_t w, size_t k) {
 static int param_copy(Sink *s, IrScalar kind, uint32_t w, uint32_t dst) {
   uint32_t n = scalar_width(kind);
   uint32_t j;
-  int ok = (n == 1u ? op2(s, OP_LOCAL_GET, w) : (i32_const(s, 32) && op2(s, OP_CALL, 0))) && op2(s, OP_LOCAL_SET, dst);
+  int ok = (n == 1u ? op2(s, OP_LOCAL_GET, w) : (i32_const(s, 32) && op2(s, OP_CALL, FUNC_ALLOC))) && op2(s, OP_LOCAL_SET, dst);
   for (j = 0; n == 4u && j < 4u && ok; j++)
     ok = op2(s, OP_LOCAL_GET, dst) && put_byte(s, OP_I32_WRAP_I64) && op2(s, OP_LOCAL_GET, w + j) &&
          memarg(s, OP_I64_STORE, j);
   return ok;
+}
+
+/* S4 U3a (Q-S3-13): when env.budget_left gives less than NEED (the steps
+   bound B of the entry), the call returns (2, B), `Underfunded B`. The
+   compare is unsigned: the default budget 2^64 - 1 is the i64 value -1. */
+static int budget_test(Sink *s, uint64_t need) {
+  return op2(s, OP_CALL, FUNC_BUDGET) && i64_const(s, need) && put_byte(s, OP_I64_LT_U) && put_byte(s, OP_IF) &&
+         put_byte(s, TYPE_EMPTY) && i64_const(s, WASM_UNDERFUNDED) && i64_const(s, need) && put_byte(s, OP_RETURN) &&
+         put_byte(s, OP_END);
 }
 
 /* lower_entry ends each body with RETURN at the top level, and the stack is
@@ -399,7 +451,12 @@ static int part_entry(Sink *s, const void *arg) {
   size_t k;
   int ok;
   s->base = 0;
-  ok = put_uleb(s, 1) && put_uleb(s, locals) && put_byte(s, TYPE_I64) && i64_const(s, 0) && op2(s, OP_GLOBAL_SET, 0);
+  /* S4 U2 (D4, Q-S4-U2-1 (a)): with the meter, the first code sets $steps to
+     1 + P, before the heap reset and the parameter guards. S4 U3a (D4): then
+     the budget test, before the heap reset. */
+  ok = put_uleb(s, 1) && put_uleb(s, locals) && put_byte(s, TYPE_I64) &&
+       (s->meter == 0u || (i64_const(s, 1u + (uint64_t)fn->param_count) && op2(s, OP_GLOBAL_SET, 1))) &&
+       budget_test(s, fn->steps) && i64_const(s, 0) && op2(s, OP_GLOBAL_SET, 0);
   for (k = 0; k < fn->param_count && ok; k++) {
     ok = param_guard(s, fn->params[k], w, k);
     w += scalar_width(fn->params[k]);
@@ -420,7 +477,9 @@ static int part_types(Sink *s, const void *arg) {
   const IrProgram *prog = arg;
   size_t i;
   size_t k;
-  int ok = put_uleb(s, 1u + prog->func_count) && put_byte(s, TYPE_FUNC) && put_uleb(s, 1) && put_byte(s, TYPE_I32) &&
+  /* S4 U3a (D1): type 0 is the import () -> i64, type 1 the allocator. */
+  int ok = put_uleb(s, 2u + prog->func_count) && put_byte(s, TYPE_FUNC) && put_uleb(s, 0) && put_uleb(s, 1) &&
+           put_byte(s, TYPE_I64) && put_byte(s, TYPE_FUNC) && put_uleb(s, 1) && put_byte(s, TYPE_I32) &&
            put_uleb(s, 1) && put_byte(s, TYPE_I64);
   for (i = 0; i < prog->func_count && ok; i++) {
     ok = put_byte(s, TYPE_FUNC) && put_uleb(s, wasm_width(&prog->funcs[i]));
@@ -430,11 +489,17 @@ static int part_types(Sink *s, const void *arg) {
   return ok;
 }
 
+/* S4 U3a (D2): the one import, function 0: env.budget_left, type 0. */
+static int part_imports(Sink *s, const void *arg) {
+  (void)arg;
+  return put_uleb(s, 1) && put_name(s, "env") && put_name(s, "budget_left") && put_byte(s, 0) && put_uleb(s, 0);
+}
+
 static int part_functions(Sink *s, const void *arg) {
   const IrProgram *prog = arg;
   size_t i;
   int ok = put_uleb(s, 1u + prog->func_count);
-  for (i = 0; i <= prog->func_count && ok; i++) ok = put_uleb(s, i);
+  for (i = 0; i <= prog->func_count && ok; i++) ok = put_uleb(s, FUNC_ALLOC + i); /* S4 U3a: function I, type I */
   return ok;
 }
 
@@ -451,24 +516,42 @@ static int part_memory(Sink *s, const void *arg) {
   return put_uleb(s, 1) && put_byte(s, 1) && put_uleb(s, pages) && put_uleb(s, pages);
 }
 
+static int put_global(Sink *s, unsigned mut, uint64_t value) {
+  return put_byte(s, TYPE_I64) && put_byte(s, mut) && i64_const(s, value) && put_byte(s, OP_END);
+}
+
+/* Global 0: the heap pointer. S4 U2 (D3): with the meter, global 1 ($steps),
+   a mutable i64 with the start value 0. S4 U4 (Q-S4-2 (a)): global
+   1 + meter + K is the immutable i64 bound of entry K (`NAME$cost`). */
 static int part_global(Sink *s, const void *arg) {
-  (void)arg;
-  return put_uleb(s, 1) && put_byte(s, TYPE_I64) && put_byte(s, 1) && i64_const(s, 0) && put_byte(s, OP_END);
+  const IrProgram *prog = arg;
+  size_t i;
+  int ok = put_uleb(s, 1u + s->meter + prog->func_count) && put_global(s, 1, 0) &&
+           (s->meter == 0u || put_global(s, 1, 0));
+  for (i = 0; i < prog->func_count && ok; i++) ok = put_global(s, 0, prog->funcs[i].steps);
+  return ok;
 }
 
 static int part_exports(Sink *s, const void *arg) {
   const IrProgram *prog = arg;
   const char *memory_name = "memory";
   size_t i;
-  int ok = put_uleb(s, prog->func_count + 1u);
+  /* S4 U2 (D3): + `$steps`. S4 U4 (Q-S4-2 (a)): + `NAME$cost` per entry. */
+  int ok = put_uleb(s, 2u * prog->func_count + 1u + s->meter);
   for (i = 0; i < prog->func_count && ok; i++) {
     const char *name = prog->funcs[i].name;
     /* '$' cannot occur in a source identifier. */
     if (strcmp(name, "memory") == 0) memory_name = "$memory";
-    ok = put_name(s, name) && put_byte(s, 0) && put_uleb(s, 1u + i);
+    ok = put_name(s, name) && put_byte(s, 0) && put_uleb(s, FUNC_ENTRY + i);
   }
-  /* S3 U6a part c (D7): the memory, where a word result is (Q-S3-14). */
-  return ok && put_name(s, memory_name) && put_byte(s, 2) && put_uleb(s, 0);
+  /* S3 U6a part c (D7): the memory, where a word result is (Q-S3-14). S4 U2
+     (D3): with the meter, then `$steps`, kind 3 (global), index 1. */
+  ok = ok && put_name(s, memory_name) && put_byte(s, 2) && put_uleb(s, 0) &&
+       (s->meter == 0u || (put_name(s, "$steps") && put_byte(s, 3) && put_uleb(s, 1)));
+  /* S4 U4 (Q-S4-2 (a)): `NAME$cost`, kind 3 (global), index 1 + meter + K. */
+  for (i = 0; i < prog->func_count && ok; i++)
+    ok = put_cost_name(s, prog->funcs[i].name) && put_byte(s, 3) && put_uleb(s, 1u + s->meter + i);
+  return ok;
 }
 
 static int part_code(Sink *s, const void *arg) {
@@ -485,16 +568,17 @@ int target_abi_line(const IrFunc *fn, FILE *out, FILE *err) {
   return 1;
 }
 
-/* Both parts are the module bytes. */
+/* The main and the runtime part are the module bytes. S4 U2 (D2): the meter
+   part is the module bytes with the meter (global 1, `$steps`, the meter code). */
 int target_write(const IrProgram *prog, TargetPart part, FILE *out, FILE *err) {
   static const unsigned char header[8] = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
-  Sink s = {out, 0, err, 0};
+  Sink s = {out, 0, err, 0, part == TARGET_PART_METER ? 1u : 0u};
   size_t i;
   int ok = 1;
-  (void)part;
   for (i = 0; i < sizeof header && ok; i++) ok = put_byte(&s, header[i]);
-  ok = ok && section(&s, SECTION_TYPE, part_types, prog) && section(&s, SECTION_FUNCTION, part_functions, prog) &&
-       section(&s, SECTION_MEMORY, part_memory, prog) && section(&s, SECTION_GLOBAL, part_global, NULL) &&
+  ok = ok && section(&s, SECTION_TYPE, part_types, prog) && section(&s, SECTION_IMPORT, part_imports, NULL) &&
+       section(&s, SECTION_FUNCTION, part_functions, prog) &&
+       section(&s, SECTION_MEMORY, part_memory, prog) && section(&s, SECTION_GLOBAL, part_global, prog) &&
        section(&s, SECTION_EXPORT, part_exports, prog) && section(&s, SECTION_CODE, part_code, prog);
   if (!ok && ferror(out)) fputs("langc: IO: -: cannot write the wasm module\n", err);
   return ok;

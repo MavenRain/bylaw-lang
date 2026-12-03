@@ -1308,6 +1308,513 @@ USER commits. Next: slice S4 (section 7: the cost bound, `budget_left`,
 `Underfunded`, the bound in the ABI); its units and its questions
 (section 11) come in the S4 design session.
 
+### S4 units (hand build, USER ruling 2026-12-01)
+
+S4 base (USER ruling 2026-12-01). The USER committed S3 as ec0a6a3 on
+00aaab4. Its tree is 596d2262, not the staged tree 4c6b8008: the commit
+has 7 more file changes (+33/-20). `src/front/check.c` reads upper-case
+hex digits; `src/wasm.c` exports the memory as `$memory` when an entry
+has the name `memory`; `test/ir/decode.lang` has the new entry `memory`
+(U256 to U256); `test/gate.sh` has one new row and two changed word
+rows; `test/run-wasm.mjs` reads `$memory` first; `SPEC.md` and
+`docs/host/README.md` changed too. S4 builds on ec0a6a3. U1 measures the
+gate count lines of ec0a6a3 before its first edit (the new entry can
+change the lines of S3 session 24).
+
+The rulings are Q-S4-1 to Q-S4-5 (section 11), each (a). Each unit keeps
+each gate EXIT 0, the differential grid at 0 mismatches and the opcode
+scan at 0 trap sites. `langc eval` does not change (Q-S4-4 (a)). The
+`func` line of `langc ir` and `test/grid.awk` do not change. The cost
+unit is the IR step (Q-S4-1 (a)): the cost of a call is the count of IR
+statements that it runs, plus a constant for the prologue. The bound B
+of an entry is the largest cost of a call. The pass gives B in the walk
+of the heap bound (`src/bound.c`), and the meter build measures the
+cost. The import is `env.budget_left`, type `() -> i64` (T5). The
+prologue calls it before the parameter guards: when the result is less
+than B, the entry returns status 2 and the value B (`Underfunded need`,
+Q-S3-13); else it continues. The bound of each entry is an exported
+immutable i64 global `NAME$cost` and a line of `langc cost FILE`
+(Q-S4-2 (a)).
+
+| Unit | Content | C lines (est.) | Rows |
+|---|---|---|---|
+| U1 DONE | The cost pass: `ir_cost_bound` beside `ir_heap_bound` in `src/bound.c`, in the same walk (a steps field in the state). A statement costs 1. A loop adds its count times the steps of one walk of its test and body. An IF or a SWITCH adds the larger arm. The prologue costs 1, plus 1 for each parameter. An entry with no constant steps bound, or with a bound above `IR_COST_LIMIT`, refuses with `REFUSE_LOWER` (new why texts). `langc cost FILE` prints `NAME steps=S heap=H depth=D` for each entry (T-9: D from the call graph; H removes the S3 limit "`langc ir` does not print `heap_bytes`") | 150 | the base count lines of ec0a6a3; `langc cost` rows with hand-counted bounds for 3 small entries; one refusal row; new count line `cost: N rows checked` |
+| U2 DONE | The meter (Q-S4-1 (a)): `langc build --meter FILE -o OUT` adds a mutable i64 global and the export `$steps`. It adds the prologue constant at the start of each entry and 1 before each IR statement. The plain build does not change (cmp of each plain module) | 90 | each grid case of each gate module runs on its meter module, and `$steps` <= the steps of `langc cost`; new count line `metered: N cases, 0 over bound`; the scan passes on each meter module |
+| U3a DONE | `budget_left` and `Underfunded`: the type and the import; the function indices move up by 1 (the allocator is function 1, entry K is function 2 + K); the prologue test above; `src/scan.c` reads the import section; `test/run-wasm.mjs` takes `--budget N` (default 2^64 - 1) and prints `underfunded NEED` for status 2 | 80 | the grid and the differential do not change (budget 2^64 - 1); node rows (Q-S4-4 (a)): each entry of `test/ir/decode.lang` at the budget B - 1 gives `underfunded B`, and at the budget B the normal result; new count line `underfunded: N rows checked` |
+| U3b DONE | The `Entry A` result ABI (Q-S4-5 (a)): an entry whose result type is `Entry A` returns (0, v) for `ok v`, (1, c) for `refused c` and (2, n) for `underfunded n`, so the source `underfunded` and the prologue share status 2. `REFUSE_ENTRY` stays only for an Entry value that is not the result of an entry. The `func` line of such an entry and the result text of each form: decide them in the U3b design (S3 TRAPS 14 and 47) | 80 | an `Entry A` fixture on the grid and the differential; node rows for each status; the steps bound covers each path |
+| U4 DONE | The bound in the ABI (Q-S4-2 (a)): each entry gets the exported immutable i64 global `NAME$cost` with the value B. A source name cannot contain `$` | 40 | for each gate module, each `NAME$cost` equals the steps of `langc cost`; the `$memory` row passes |
+| U5 DONE | `bind` on a run-time list (Q-S4-3 (a)): the pass walks a loop with a constant count K (a `natLe` guard, K at most `IR_UNROLL_CAP`) K times, so a list walk in the loop gets the `cells` bound of each run. `bindUp` and `bindSkip` leave `test/ir/bind-walk.lang` for a grid fixture when their heap and steps bounds fit the limits | 120 | the two entries on the grid, the meter row and the differential; the refusal fixture keeps one entry above the cap |
+| U6 DONE | The host documents in one step (as Q-S3-11 (a)): `SPEC.md`, `docs/host/README.md`, `docs/host/CAPABILITY.md`, `probe/CAPABILITY.md`, `formers/tcc-wasm.md`, `domain/README.md`: the import, status 2, the cost unit, `langc cost`, `--meter`, `NAME$cost`, the `Entry A` result, the end of the `bind` HOST-LIMIT; the wide host rg comes in STEP 1. Then the S4 close | 0 | the old texts find no line; gate GREEN |
+
+The S4 row of the slice table closes at U2: from U2 on, the gate
+measures the cost of each grid case and compares it with the bound. U3a
+to U5 keep that row green. Each unit that makes a host text stale puts
+the site in its DONE note for row U6.
+
+U1 DONE (S4 session 3, 2026-12-01). The base count lines of ec0a6a3
+(equal to S3 session 24): `examples: 10 checked, 0 failed`; `parse
+refusals: 9 checked`; `check refusals: 61 checked`; `evals: 41 checked`;
+`obligations: 9 files checked`; `restrict: 10 checked`; `restrict evals:
+75 checked`; `ir: 10 lowered`; `wasm: 14 modules valid`; `differential:
+1651 cases, 0 mismatches`; `scan: 14 modules compared, 0 trap sites`;
+`decode: 13 rows checked`; `words: 33 rows checked`; `gate: 0 failures`.
+
+The U1 files: src/bound.c, src/bound.h, src/ir.h, src/front/lower.c,
+src/main.c, test/gate.sh, test/ir/steps.lang (new),
+examples/algebra.lang and examples/entries.lang. D1: a call costs the
+prologue constant plus 1 for each IR statement that it runs, with the
+statements and the nesting that `emit_block` of src/wasm.c walks, so the
+U2 meter counts the same unit. D2: SET, ALLOC and RETURN cost 1; an IF
+or a SWITCH costs 1 plus its largest arm (a SWITCH with 0 arms costs 1);
+a REPEAT or a WHILE costs 1 plus the bound of its count at the loop
+start times the steps of one walk of its body; the WHILE test costs 0.
+D3: the prologue costs 1 plus 1 for each parameter. D4: the State of
+src/bound.c has the field `steps`, `walk_stmt` adds 1 before its switch,
+`join` takes the larger value, a loop sets base + R * (body - base) as
+the heap does (R = TOP with a body that has steps sets `open_steps`),
+and `ir_cost_bound` uses the walk of `ir_heap_bound`, so the heap result
+does not change. D5: `IR_COST_LIMIT` is 2^32 (src/bound.h);
+src/front/lower.c runs the cost pass after the heap pass and refuses
+with REFUSE_LOWER "the steps of a call have no constant bound: WHY",
+where WHY is "a loop has no constant count; add a natLe bound" or "the
+bound is larger than the steps limit of the host; make the natLe bound
+smaller", so test/ir/unbounded.lang keeps its heap message. D6: `langc
+cost FILE` prints `NAME steps=S heap=H depth=D` for each entry in the
+`langc ir` sequence, with H = `heap_bytes` and D = 1 (the IR has no call
+statement, PLAN T-9); `IrFunc` has the field `steps` (src/ir.h), and the
+`func` line of `langc ir` does not change. D7: the hand counts are `mix
+steps=9 heap=0 depth=1` and `memory steps=3 heap=32 depth=1`
+(test/ir/decode.lang) and `proofMove steps=11 heap=0 depth=1`
+(test/ir/proof-trap.lang). D8: the gate checks one well-formed `langc
+cost` line for each `func` line of `langc ir` for the 5 files that lower
+and the 3 pins of D7 (the new count line `cost: 8 rows checked`), and
+the refusal fixture test/ir/steps.lang (a Nat fold with no allocation
+and no natLe test) is in the REFUSE_LOWER rows of `langc ir` and `langc
+build`.
+
+Ruling Q-S4-U1-1 (a), USER 2026-12-01: the gate ir and wasm rows also
+lower examples/algebra.lang and examples/entries.lang, where the entry
+`square` (a Nat fold with no natLe test and no allocation) refused; it
+is now `flagIf (natLe n 65536) (fold (fun (acc : Nat) => flagIf
+(natAddOk acc n) (natAdd acc n) 0) 0 n) 0` (the form of
+test/ir/spine.lang), and a result for n > 65536 changes to 0. `langc
+cost` gives algebra.lang `square steps=327688 heap=0 depth=1` and
+entries.lang `square steps=327688 heap=0 depth=1`.
+
+The gate count lines after U1: `examples: 10 checked, 0 failed`; `parse
+refusals: 9 checked`; `check refusals: 61 checked`; `evals: 41 checked`;
+`obligations: 9 files checked`; `restrict: 10 checked`; `restrict evals:
+75 checked`; `ir: 10 lowered`; `wasm: 14 modules valid`; `differential:
+1651 cases, 0 mismatches`; `scan: 14 modules compared, 0 trap sites`;
+`decode: 13 rows checked`; `words: 33 rows checked`; `cost: 8 rows
+checked`; `gate: 0 failures`.
+
+For row U6: SPEC.md and docs/host/*.md do not name `langc cost`,
+`IR_COST_LIMIT` or the cost refusal.
+
+U2 DONE (S4 session 5, 2026-12-02). The U2 files: src/target.h,
+src/wasm.c (also the module layout comment), src/main.c,
+test/run-wasm.mjs and test/gate.sh. D1: the flag is `langc build PROG -o
+OUT --meter` (it follows PROG, as `--runtime` does; the order `--meter
+FILE` of the U2 row is not the parser order); `Options` has `meter`, the
+usage line names `[--meter]`, and the flag selects the part
+`TARGET_PART_METER` of src/target.h; with `--runtime` too, the meter
+part wins (`build_part` of src/main.c). D2: `Sink` of src/wasm.c has
+`uint32_t meter`, which `target_write` sets from the part and `sized`
+copies into its counting sink; with meter 0 each emitter writes the
+bytes of ec0a6a3. D3: with the meter, global 1 is a mutable i64 with the
+start value 0, exported as `$steps` (kind 3, after the memory export); a
+source identifier cannot contain `$`. D4: the first code of each entry,
+before the heap reset and the parameter guards, is `i64.const 1 + P;
+global.set 1` (P = the IR parameters), so a refused call counts its
+prologue. D5: `meter_add` writes `global.get 1; i64.const 1; i64.add;
+global.set 1` before each statement that `emit_block` walks; the WHILE
+test costs 0, so on each path `$steps` is at most the steps of `langc
+cost`. D6: no new scan row: global.get, global.set, i64.const and
+i64.add are known to src/scan.c, and i64.add wraps (R1). D7:
+test/run-wasm.mjs ends each line with ` steps=N` when the module exports
+`$steps`, read after each call; a plain module has no `$steps`, so the
+differential output does not change. D8: the gate row after the cost
+row: for each of the 14 modules of the wasm loop, the plain and the
+meter build, wasm-validate and `langc scan` of the meter module, and
+node on both modules for each grid case; each meter result equals the
+plain result and each N is at most the steps of the entry in `langc
+cost` (count line `metered: N cases, 0 over bound`). D9:
+s4/u2/u2-gate.sh builds the 14 modules and test/ir/decode.lang with the
+old and the new build/langc and compares the bytes: `plain cmp: 15
+modules same, 0 differ`.
+
+Ruling Q-S4-U2-1 (a), USER 2026-12-01: each entry SETS `$steps` to 1 + P
+at its start (a reset, as for the heap pointer), so after a call
+`$steps` is the steps of that call and the host never writes it; the
+gate reads `$steps` after each call.
+
+The gate count lines after U2: `examples: 10 checked, 0 failed`; `parse
+refusals: 9 checked`; `check refusals: 61 checked`; `evals: 41 checked`;
+`obligations: 9 files checked`; `restrict: 10 checked`; `restrict evals:
+75 checked`; `ir: 10 lowered`; `wasm: 14 modules valid`; `differential:
+1651 cases, 0 mismatches`; `scan: 14 modules compared, 0 trap sites`;
+`decode: 13 rows checked`; `words: 33 rows checked`; `cost: 8 rows
+checked`; `metered: 1651 cases, 0 over bound`; `gate: 0 failures`;
+`plain cmp: 15 modules same, 0 differ`. The bounds of `langc cost` do
+not change.
+
+For row U6: these lines name `langc build` with no `--meter`:
+formers/tcc-wasm.md:9, probe/CAPABILITY.md:45, formers/FORMERS.md:273,
+docs/host/CAPABILITY.md:74, docs/host/README.md:82,
+docs/host/README.md:189; no host document names `$steps` or the meter
+part.
+
+U3a DONE (S4 session 6, 2026-12-02). The U3a files: src/wasm.c (also the
+module layout comment), test/run-wasm.mjs and test/gate.sh; src/scan.c
+does not change. D1: The type section has 2 + N types: type 0 is () ->
+i64 (the import), type 1 is the allocator (i32) -> i64, type 2 + K is
+entry K, so function I has the type I; the function section writes
+FUNC_ALLOC + i for the allocator and each entry. D2: The import section
+(id 2, after the type section, `part_imports`) has one import: module
+`env`, name `budget_left`, kind 0 (function), type 0. It is function 0
+(FUNC_BUDGET); the allocator is function 1 (FUNC_ALLOC: each `call` of
+the allocator in `emit_alloc` and `param_copy`); entry K is function 2 +
+K (FUNC_ENTRY: the export of entry K). The code section keeps 1 + N
+bodies (an import has no body). D3: `budget_test` writes `call 0;
+i64.const B; i64.lt_u; if; i64.const 2; i64.const B; return; end`, with
+B the `steps` field of the IrFunc (U1 D6, the bound of `langc cost`) and
+WASM_UNDERFUNDED = 2 (Q-S3-13). The compare is unsigned: the default
+budget 2^64 - 1 is the i64 value -1. D4: The prologue order: the meter
+code (U2 D4 stays the first code), the budget test, the heap reset, the
+parameter guards. An underfunded call does not change the heap pointer,
+and with the meter `$steps` is 1 + P after it. The budget test adds no
+meter step (the prologue constant 1 + P of U1 D3 covers it), so the
+bounds of `langc cost` do not change. D5: No scan change: src/scan.c
+decodes the import section since S3 U1 (`scan_imports` counts the
+function imports for the function index), and call, i64.const, i64.lt_u,
+if, return and end do not trap; test/scan/expect.txt has counts only and
+does not change. D6: test/run-wasm.mjs takes `--budget N` as its first
+argument (default 2^64 - 1), gives the instance the imports `{ env: {
+budget_left: () => N } }`, and prints `underfunded NEED` for status 2
+(then ` steps=N` for a meter module). The grid, differential, decode,
+words and meter rows use the default budget, so their output does not
+change. D7: The gate row after the `memory` row of test/ir/decode.lang
+(the gate removes `$tmp`, with decode.wasm, before the meter row): for
+the first grid case of each entry of test/ir/decode.lang, with B from
+`langc cost`, the budget B - 1 gives `underfunded B`, and the budget B
+gives the result of the default budget, which is not empty,
+`underfunded`, `trap` or an error (the control); new count line
+`underfunded: 6 rows checked`.
+
+The gate count lines after U3a: `examples: 10 checked, 0 failed`; `parse
+refusals: 9 checked`; `check refusals: 61 checked`; `evals: 41 checked`;
+`obligations: 9 files checked`; `restrict: 10 checked`; `restrict evals:
+75 checked`; `ir: 10 lowered`; `wasm: 14 modules valid`; `differential:
+1651 cases, 0 mismatches`; `scan: 14 modules compared, 0 trap sites`;
+`decode: 13 rows checked`; `underfunded: 6 rows checked`; `words: 33
+rows checked`; `cost: 8 rows checked`; `metered: 1651 cases, 0 over
+bound`; `gate: 0 failures`. The bounds of `langc cost` do not change.
+
+For row U6: docs/host/README.md:114 (status 2 stays free for
+`Underfunded`), docs/host/README.md:155 to 164 (function 0 is the
+allocator, function 1 + K is entry K), SPEC.md:188 (`2 Underfunded
+(slice S4)`); no host document names `env.budget_left`, the import
+section or `--budget`.
+
+U3b DONE (S4 session 8, 2026-12-02). The U3b files: src/front/check.h,
+src/front/check.c, src/ir.h, src/front/lower.c, src/wasm.c,
+test/grid.awk, test/run-wasm.mjs, test/gate.sh, examples/entries.lang
+and test/ir/entry.lang; src/bound.c and src/scan.c do not change. D1:
+src/front/check.h has `typedef enum { RESULT_VALUE, RESULT_ENTRY }
+ResultForm;` and the field `ResultForm result_form;` of `Entry` (the
+memset of `entry_of` gives RESULT_VALUE). `entry_of` of
+src/front/check.c also takes a result `Entry A` with A an entry kind
+(`val_is(t, OP_ENTRY)`, then `entry_kind(t->args[0], ...)`) and sets
+RESULT_ENTRY; an `Entry A` with A a domain type
+(test/restrict/mirror.lang and rules.lang) is still not an entry. `langc
+eval FILE NAME ARGS` of such an entry prints with `print_normal`, the
+form of a def that is not an entry: `ok 2`, `refused 7`, `underfunded
+9`, `ok 5u`. D2: src/ir.h has `typedef enum { IR_RESULT_VALUE,
+IR_RESULT_ENTRY } IrResultForm;` and the field `IrResultForm form;` of
+IrFunc; `lower_entry` sets it with `form_of` (a switch, each case). The
+RETURN comment: with field_count 1 (an Entry result, S4 U3b), fields[0]
+is the status. The only users of `IrFunc.result` are src/front/lower.c
+:559 and :1619 (src/target.h has none). D3: src/front/lower.c: OP_OK,
+OP_REFUSED and OP_UNDERFUNDED lower to a heap block of the tag and 1
+field, with the tag 0, 1 and 2 (the status of Q-S4-5): `ctor_full(l, b,
+v, 0, 1, TAG, out)`, as OP_SOME does. For RESULT_ENTRY, `entry_return`
+emits RETURN with expr `ex_load(l, w, 1)` and fields {`ex_load(l, w,
+0)`} (an IR expression is pure, so two loads of w are safe).
+OP_ENTRY_ELIM still refuses with REFUSE_ENTRY and the new message "an
+entry on an Entry value at run time has no Wasm lowering; only the
+result of an entry can be an Entry value (HOST-LIMIT)"; the comment of
+`entry_refused` and the comment of test/ir/entry.lang change to match.
+D4: The func line of an Entry entry is `func NAME (PARAMS) -> entry
+KIND, N locals` (`form_word` gives "" or "entry "); the func line of
+each old entry does not change (TRAP 14). A RETURN with a status prints
+`return STATUS, EXPR`. D5: src/wasm.c RETURN writes the status
+`i64_const(s, WASM_OK)` when field_count is 0, else `emit_expr` of
+fields[0], then the value and `return`; `part_types` gives each entry 2
+i64 results already, so the types do not change, and the U3a budget test
+stays (status 2, B). src/bound.c does not change: RETURN costs 1, and
+the ALLOC of the block costs 1 and 16 heap bytes on its path. D6:
+test/grid.awk gives the result `entry nat` or `entry flag` the name
+`NAME@entry`, and `entry u256` or `entry addr` the name
+`NAME@entry-u256` or `NAME@entry-addr`. test/run-wasm.mjs: a kind
+`entry` or `entry-W` prints status 0 as `ok ` and the VALUES text of W
+(W empty for `entry`), and status 1 and 2 as before; `call` accepts
+these kinds. No fixture has an `Entry Flag` entry: eval prints `ok
+flagYes` and node would print `ok 1` (open for a later row). D7: The
+fixture is in examples/entries.lang (no new module, so no new scan
+line): `tier : (n : Nat) -> Entry Nat` with the body `flagIf (natLe n 3)
+(ok n) (flagIf (natLe n 5) (refused 7) (underfunded 9))`, and `wtier :
+(x : U256) -> Entry U256` with the body `ok x`; the name `pick` of the
+session 7 draft is an old entry of the file. The grid gives tier 10
+cases and wtier 6, so the differential and the metered row go to 1667
+cases. D8: The gate row before `rm -rf "$tmp"` (TRAP 80) runs node on
+$tmp/entries.wasm: `tier@entry 2` gives `ok 2`, `tier@entry 5` gives
+`refused 7`, `tier@entry 7` gives `underfunded 9`; with B the steps of
+tier in `langc cost examples/entries.lang`, the budget B - 1 gives
+`underfunded B` and the budget B gives `ok 2`; the new count line `entry
+status: 5 rows checked` follows the `words` line. `ir: 10 lowered`,
+`wasm: 14 modules valid`, `scan: 14 modules compared` and `underfunded:
+6 rows checked` stay; `langc cost examples/entries.lang` has the 2 new
+lines tier and wtier at its end, and each old bound stays.
+
+The gate count lines after U3b: `examples: 10 checked, 0 failed`; `parse
+refusals: 9 checked`; `check refusals: 61 checked`; `evals: 41 checked`;
+`obligations: 9 files checked`; `restrict: 10 checked`; `restrict evals:
+75 checked`; `ir: 10 lowered`; `wasm: 14 modules valid`; `differential:
+1667 cases, 0 mismatches`; `scan: 14 modules compared, 0 trap sites`;
+`decode: 13 rows checked`; `underfunded: 6 rows checked`; `words: 33
+rows checked`; `entry status: 5 rows checked`; `cost: 8 rows checked`;
+`metered: 1667 cases, 0 over bound`; `gate: 0 failures`. `langc cost
+examples/entries.lang` adds `tier steps=10 heap=16 depth=1` and `wtier
+steps=4 heap=48 depth=1`; each old bound does not change.
+
+For row U6: SPEC.md and docs/host/*.md on the Entry result of an entry
+(status 0 ok, 1 refused, 2 underfunded; the value or the code) and the
+new REFUSE_ENTRY text; SPEC.md:188 (`2 Underfunded (slice S4)`).
+
+U4 DONE (S4 session 9, 2026-12-02). The U4 files: src/wasm.c (also the
+module layout comment), test/run-wasm.mjs and test/gate.sh; src/scan.c,
+src/bound.c and src/front/lexer.c do not change. D1: src/wasm.c adds
+helper put_cost_name (writes length-prefixed NAME followed by "$cost"
+without a buffer) and put_global (writes TYPE_I64, mutability, i64.const
+value, OP_END). A source identifier cannot contain '$'
+(src/front/lexer.c is_ident_start and is_ident_char), so NAME$cost
+cannot collide with any entry export NAME, "memory", "$memory" or
+"$steps". D2: part_global of src/wasm.c takes const IrProgram *prog
+(target_write passes prog instead of NULL) and writes 1 + s->meter +
+prog->func_count globals: global 0 is the mutable i64 heap pointer (init
+0), global 1 with --meter is the mutable i64 $steps (init 0), and global
+1 + s->meter + K is the immutable i64 bound of entry K with init
+i64.const fn->steps. Keeping global 0 and global 1 unchanged leaves
+part_alloc, meter_add and part_entry unchanged (zero code-section
+change). D3: part_exports of src/wasm.c writes 2 * prog->func_count + 1
++ s->meter exports: entry K as function FUNC_ENTRY + K, the memory as
+"memory" (or "$memory" if an entry is named "memory"), "$steps" as
+global 1 when s->meter is 1, and NAME$cost as global 1 + s->meter + K
+for each entry K. The module layout comment of src/wasm.c documents
+global 1 + meter + K and NAME$cost. D4: src/scan.c,
+test/scan/expect.txt, src/bound.c, src/front/lexer.c and langc abi do
+not change: scan_section skips the global and export sections, the code
+section bytes are unchanged, and langc cost bounds do not change. D5:
+test/run-wasm.mjs adds the flag --costs FILE: it instantiates FILE with
+env.budget_left, checks that each export ending in "$cost" is an
+immutable i64 WebAssembly.Global (typeof value is bigint, and writing
+value throws TypeError), and prints "NAME VALUE" in export order. D6:
+test/gate.sh checks --costs against langc cost for all 15 gate modules
+(the 14 wasm loop modules plus test/ir/decode.lang, whose $memory row
+runs above) before rm -rf "$tmp" (new count line "cost globals: 15
+modules, 66 entries checked"), and also checks --costs on all 14 --meter
+modules in the meter loop (covering global indices shifted by +1).
+
+The gate count lines after U4: `examples: 10 checked, 0 failed`; `parse
+refusals: 9 checked`; `check refusals: 61 checked`; `evals: 41 checked`;
+`obligations: 9 files checked`; `restrict: 10 checked`; `restrict evals:
+75 checked`; `ir: 10 lowered`; `wasm: 14 modules valid`; `differential:
+1667 cases, 0 mismatches`; `scan: 14 modules compared, 0 trap sites`;
+`decode: 13 rows checked`; `underfunded: 6 rows checked`; `words: 33
+rows checked`; `entry status: 5 rows checked`; `cost globals: 15
+modules, 66 entries checked`; `cost: 8 rows checked`; `metered: 1667
+cases, 0 over bound`; `gate: 0 failures`. The bounds of `langc cost` do
+not change.
+
+For row U6: docs/host/README.md:102-106 and :153 (exports and globals
+list no NAME$cost), SPEC.md:167-176 (exports and "one heap pointer
+global"); no host document names NAME$cost or the immutable cost
+globals.
+
+U5 DONE (S4 session 11, 2026-12-02). The U5 files: src/bound.h,
+src/bound.c, test/ir/spine.lang, test/ir/bind-walk.lang and
+test/gate.sh; src/wasm.c, src/scan.c, src/front/lower.c, src/ir.h,
+test/run-wasm.mjs and test/scan/expect.txt do not change. D1:
+`src/bound.h` defines `#define IR_UNROLL_CAP ((uint64_t)16)` (Q-S4-3
+(a), Q-S4-U5-2 (a)), and `src/bound.c` defines `#define IR_UNROLL_WORK
+((uint64_t)1024)` (total unrolled iterations per pass against deeply
+nested loops). `Pass` gets `uint64_t unrolls;` initialized to 0 in
+`ir_heap_bound` and `ir_cost_bound`. D2: `src/bound.c` adds
+`expr_has_cells`, `stmt_has_cells` and `block_has_cells` (exhaustive
+enum switches with no default) to check whether a loop body contains
+`IR_EXPR_CELLS`, so loops without `cells` keep the existing O(1)
+`run_loop` and all 66 old bounds do not change. D3: `src/bound.c` adds
+`unroll_loop(Pass *p, State *s, const IrStmt *st, unsigned loops,
+uint64_t runs, State *iter)`: for `i = 0 .. runs - 1` (while `!p->oom`),
+copy `s` to `iter`, call `walk_block(p, iter, &st->body, loops)` (with
+`loops` = 0, so each inner `IR_EXPR_CELLS` uses `iter->heap /
+CELL_BYTES` of that run), and `join(p, s, iter)` (sound for any runtime
+count `0 .. runs`). D4: `walk_loop` of `src/bound.c` computes `int
+unroll = loops == 0 && runs <= IR_UNROLL_CAP &&
+block_has_cells(&st->body) && p->unrolls <= IR_UNROLL_WORK - runs;`.
+When `unroll` is true it adds `runs` to `p->unrolls` and calls
+`unroll_loop` without allocating `Writes`; otherwise it runs
+`run_loop(..., loops + 1)`, so an open count or count above
+`IR_UNROLL_CAP` (or over `IR_UNROLL_WORK`) hits `IR_EXPR_CELLS` with
+`loops > 0` and refuses with `WHY_WALK`. D5: `why_text(WHY_WALK)` in
+`src/bound.c` becomes `"a list walk is in a loop whose count is open or
+above the unroll cap; add a smaller natLe bound"`, and the top comment
+of `src/bound.c` updates to describe unrolling up to `IR_UNROLL_CAP`.
+`src/wasm.c`, `src/scan.c`, `src/front/lower.c`, `src/ir.h`,
+`test/run-wasm.mjs` and `test/scan/expect.txt` do not change. D6: Under
+Q-S4-U5-1 (a), `bindUp` and `bindSkip` move from
+`test/ir/bind-walk.lang` back to `test/ir/spine.lang` with `natLe n 2`
+(exact bounds: `bindUp steps=713108 heap=1901528 depth=1` and `bindSkip
+steps=508791 heap=1744136 depth=1`; `spine.wasm` memory is 30 pages, min
+= max). `test/ir/bind-walk.lang` keeps one refusal entry `bindBig`
+(`natLe n 8`, `K = 29 > 16`). D7: `test/gate.sh` adds `bindUp 2:23`,
+`bindUp 3:0`, `bindSkip 2:1` and `bindSkip 3:0` to the `spine.lang` eval
+loop, checks `bind-walk` against `"a list walk is in a loop whose count
+is open or above the unroll cap"`, and checks `bindBig 3:36` on
+`test/ir/bind-walk.lang`. Count lines change only for the 2 new
+`spine.lang` entries: `differential: 1679 cases, 0 mismatches`, `cost
+globals: 15 modules, 68 entries checked`, `metered: 1679 cases, 0 over
+bound`; all other counts and all 66 old `langc cost` bounds stay the
+same.
+
+Ruling Q-S4-U5-1 (a), USER 2026-12-02: with `upFrom n` and `natLe n 8`,
+`cells = 29` and ~3^K growth exceeds `IR_HEAP_LIMIT` (2^30) and
+`IR_COST_LIMIT` (2^32); `bindUp` and `bindSkip` return to
+`test/ir/spine.lang` with `natLe n 2` (`K = 7`; 30 pages / 1.81 MiB;
+`bindUp 2 = 23`, `bindSkip 2 = 1`, while `bindUp 3` and `bindSkip 5`
+change to 0), and `test/ir/bind-walk.lang` keeps `bindBig` (`natLe n 8`,
+`K = 29 > cap`). Ruling Q-S4-U5-2 (a), USER 2026-12-02: `IR_UNROLL_CAP =
+16` (`IR_UNROLL_WORK = 1024`), unrolling only loops whose body contains
+`IR_EXPR_CELLS`.
+
+The gate count lines after U5: `examples: 10 checked, 0 failed`; `parse
+refusals: 9 checked`; `check refusals: 61 checked`; `evals: 41 checked`;
+`obligations: 9 files checked`; `restrict: 10 checked`; `restrict evals:
+75 checked`; `ir: 10 lowered`; `wasm: 14 modules valid`; `differential:
+1679 cases, 0 mismatches`; `scan: 14 modules compared, 0 trap sites`;
+`decode: 13 rows checked`; `underfunded: 6 rows checked`; `words: 33
+rows checked`; `entry status: 5 rows checked`; `cost globals: 15
+modules, 68 entries checked`; `cost: 8 rows checked`; `metered: 1679
+cases, 0 over bound`; `gate: 0 failures`. `langc cost
+test/ir/spine.lang` adds `bindUp steps=713108 heap=1901528 depth=1` and
+`bindSkip steps=508791 heap=1744136 depth=1`; each old bound does not
+change.
+
+For row U6: docs/host/README.md:157-158 (heap bound / `REFUSE_LOWER`
+text does not mention loop unrolling or `IR_UNROLL_CAP`),
+formers/tcc-wasm.md:18 (F5 Monad `bind` cites `test/ir/spine.lang:10`),
+and the S3 U4 HOST-LIMIT note for `bind` on a run-time list is now
+lifted (up to `IR_UNROLL_CAP` and the heap/steps limits).
+
+U6 DONE (S4 session 13, 2026-12-02). The U6 files: SPEC.md,
+docs/host/README.md, docs/host/CAPABILITY.md, probe/CAPABILITY.md and
+formers/tcc-wasm.md (no C, IR, Wasm or test file changes;
+domain/README.md and formers/FORMERS.md stay unchanged). D1: `SPEC.md`
+(sections 5, 7, 8, 9): update the `Entry result` row in section 5 (:113)
+so both the S4 `env.budget_left` prologue and the `Entry A`
+`underfunded` constructor return status 2; update section 7 (:165-193)
+with `Entry A` entries, the `env.budget_left` import (function 0, `() ->
+i64`; allocator function 1; entry K function `2 + K`), globals (`0` heap
+pointer, `1` `$steps` with `--meter`, `1 + meter + K` immutable
+`NAME$cost`), `langc cost`, `IR_HEAP_LIMIT` (2^30), `IR_COST_LIMIT`
+(2^32), `IR_UNROLL_CAP = 16` (`IR_UNROLL_WORK = 1024`), status 0/1/2 in
+the `Entry result` row, and `REFUSE_ENTRY` for non-result run-time
+`Entry` values; add the S4 checks to section 8 (:213); update O2
+(:224-225) to Q-S4-1 (a) (IR step cost unit, done in S4). D2:
+`docs/host/README.md` (CLI, Entries, Compilation, Wasm layout, Gate,
+Known limits): add `cost`, `--meter`, `obligations` and `scan` to CLI
+(:78-96); update Entries (:100-115) for `Entry A` entries, `NAME$cost`
+and `$steps` exports, status 0/1/2, `env.budget_left`, and
+`test/run-wasm.mjs --budget` and `--costs`; update Compilation
+(:127-132) to include `REFUSE_ENTRY` (and note `REFUSE_WORD`,
+`REFUSE_MAP`, `REFUSE_ELIM`); update Wasm layout (:150-168) for globals,
+function indices (`0` import, `1` allocator, `2 + K` entry K), prologue
+order (meter init, `budget_left` test, heap reset, argument decode),
+`IR_COST_LIMIT`, `IR_UNROLL_CAP = 16`, `IR_UNROLL_WORK = 1024`, and the
+lifted `bind` HOST-LIMIT; update Gate (:189-200) to all 19 count lines
+(`differential: 1679`, `underfunded: 6`, `entry status: 5`, `cost
+globals: 15 modules, 68 entries`, `cost: 8`, `metered: 1679`, 15
+`spine.lang` eval cases, `entry.lang`, `bind-walk.lang`,
+`unbounded.lang`, `steps.lang`); update Known limits (:209-214) to
+replace the stale no-step-limit statement with `IR_COST_LIMIT`,
+budget-free `EVAL_FUEL` (Q-S4-4 (a)), `Entry A`, and `cost`. D3:
+`docs/host/CAPABILITY.md` (Toolchain, Overflow tests, Limits, Measured
+numbers, HOST-LIMIT reasons): add `import` to the written Wasm sections
+(:21); update `src/wasm.c` line citations (:38-39 -> :242, :245) and
+differential count (:46 -> 1679); update Limits (:50-68) line citations,
+replace the stale `memory.grow`/allocator-trap and `2^63` spine fuel
+bullets with fixed memory (`IR_HEAP_LIMIT`, `src/bound.h:10`), static
+IR-step bound (`IR_COST_LIMIT`, `src/bound.h:11`, `env.budget_left`,
+`NAME$cost`, `langc cost`, `--meter`), and heap-relative `cells`
+(`src/front/lower.c:1103`) with `IR_UNROLL_CAP = 16` (`src/bound.h:12`)
+and `IR_UNROLL_WORK = 1024` (`src/bound.c:31`); update Measured numbers
+(:72-75 -> 1679 differential and 1679 metered cases, 68 cost globals
+across 15 modules, 2530 bytes plain for 14 entries in
+`examples/entries.lang`); update HOST-LIMIT reasons (:84-90) line
+citations (`src/front/lower.c:593`, `:1317`), add `REFUSE_ENTRY`
+(`:614`, `test/ir/entry.lang`), note
+`REFUSE_WORD`/`REFUSE_MAP`/`REFUSE_ELIM`, and record `bind` lowering up
+to `IR_UNROLL_CAP` (`test/ir/spine.lang:28-29`, refusal in
+`test/ir/bind-walk.lang:10`). D4: `probe/CAPABILITY.md` (sections 1, 4,
+6): keep the 2026-11-24 probe log measurements at `0020ab5`, adding the
+S2/S3/S4 updates in place (as S3 U9 did at :76-80): Build (`[--meter]`,
+`env.budget_left`, `NAME$cost`, 2530 bytes plain for 14 entries), Run
+(`[--budget N]`, `--costs`), the 8 subcommands (`cost`, `obligations`,
+`scan`), section 4 (:86-87) past tense for Wasm overflow and bad-flag
+traps, and section 6 (:106-109) noting S4 static IR-step bounds (`langc
+cost`, `NAME$cost`, `env.budget_left`, `IR_COST_LIMIT`, `--meter`). D5:
+`formers/tcc-wasm.md` (:8-10, :17-21, new `F5:` note before :30): update
+DONE definition to cover `langc cost`, `langc build` (plain or
+`--meter`), and constant heap and IR-step limits; update
+`test/ir/spine.lang` evidence lines (`:13` F4, `:14` and `:28` F5, `:16`
+F6, `:12` F7, `:15` F8); add an `F5:` note recording that `bind` on a
+run-time list lowers up to `IR_UNROLL_CAP = 16` (`IR_UNROLL_WORK =
+1024`) within `IR_HEAP_LIMIT` and `IR_COST_LIMIT`
+(`test/ir/spine.lang:28-29`; refusal `test/ir/bind-walk.lang:10`). D6:
+Kept unchanged: `domain/README.md` (0 stale lines after full read),
+`formers/FORMERS.md` (`:273` describes `tcc-js`, not `tcc-wasm`), and
+historical DONE notes in `docs/PLAN.md`. D7: Stale-text gate check: `rg
+-n` over `SPEC.md`, `docs/host/README.md`, `docs/host/CAPABILITY.md`,
+`probe/CAPABILITY.md`, `formers/tcc-wasm.md` and `domain/README.md`
+returns 0 matches for every retired pattern listed in section
+"Stale-text rg patterns" below, and `rg -n '[^\x00-\x7F]'` returns 0
+matches on the five changed documents and `docs/PLAN.md`. D8: No C, IR,
+Wasm or test file changes: `make -B build`, `make check-clang` and `sh
+test/gate.sh` stay GREEN with all 19 count lines and all 68 `langc cost`
+bounds unchanged. Close S4 in `docs/PLAN.md` (`| U6 DONE |`, `U6 DONE`
+note, `S4 CLOSED` note naming S5), write `s4/S4-commit-msg.txt` (no
+`Co-Authored-By`), stage all 24 S4 files (`git add`, never commit, never
+push), record `git write-tree`, and write `S5-PROMPT.md`.
+
+The gate count lines after U6 (unchanged from U5): `examples: 10
+checked, 0 failed`; `parse refusals: 9 checked`; `check refusals: 61
+checked`; `evals: 41 checked`; `obligations: 9 files checked`;
+`restrict: 10 checked`; `restrict evals: 75 checked`; `ir: 10 lowered`;
+`wasm: 14 modules valid`; `differential: 1679 cases, 0 mismatches`;
+`scan: 14 modules compared, 0 trap sites`; `decode: 13 rows checked`;
+`underfunded: 6 rows checked`; `words: 33 rows checked`; `entry status:
+5 rows checked`; `cost globals: 15 modules, 68 entries checked`; `cost:
+8 rows checked`; `metered: 1679 cases, 0 over bound`; `gate: 0
+failures`. All 68 `langc cost` bounds stay unchanged;
+`s4/u6/U6-host-rg.txt` has 0 stale-text hits and 0 non-ASCII bytes.
+
+S4 CLOSED (2026-12-02, S4 session 13). Each S4 row is DONE (U1 to U6).
+The commit message is bylaw-lang-work/s4/S4-commit-msg.txt, and the USER
+commits. Next: slice S5 (section 7: Governance: the chain check, the C
+verifier, `amend`); its units and its questions (section 12) come in the
+S5 design session.
+
 ## 8. Open questions (S1, RULED 2026-11-23)
 
 Each question has a recommended answer (a). The USER ruled all nine on
@@ -1469,3 +1976,48 @@ note in section 7 gives carry items (a) through (e).
   overflows: `conv_values` makes two closed operations that overflow
   equal; this is the trap value again in conv. (c) Stop and hand off
   with the question open.
+
+## 11. Open questions (S4, RULED 2026-12-01)
+
+Each question has a recommended answer (a). The USER ruled Q-S4-1 to Q-S4-4
+on 2026-12-01 and Q-S4-5 the same day after the first PLAN edit, each (a). Section 7 (S4 units) holds the design.
+
+- Q-S4-1, RULED (a) by the USER on 2026-12-01: the cost unit. (a) IR
+  steps: the cost of a call is the count of IR statements that it runs.
+  The bound pass gives the largest cost in the walk of the heap bound.
+  `langc build --meter` counts the steps in a mutable global (the export
+  `$steps`), and the gate checks steps <= bound on each grid case. The
+  shipped module has no counter. (b) Wasm instructions: the pass counts
+  the instructions that `src/wasm.c` writes for each IR node; the pass
+  then depends on the target, with about 2 times the C code. (c) Loop
+  iterations only: the cost is 1 plus the loop iterations, and straight
+  code costs 0.
+- Q-S4-2, RULED (a) by the USER on 2026-12-01: the bound in the ABI.
+  (a) Each entry gets an exported immutable i64 global `NAME$cost` (a
+  source name cannot contain `$`, as for `$memory`), and `langc cost
+  FILE` prints the steps bound, the heap bytes and the stack depth (T-9)
+  of each entry. (b) A custom section `bylaw.cost` and `langc cost`; a
+  host can read it before instantiation. (c) `langc cost` only; the
+  module has the bound only as the prologue constant. The OpenAPI
+  description (T3) comes in S9.
+- Q-S4-3, RULED (a) by the USER on 2026-12-01: `bind` on a run-time
+  list (the HOST-LIMIT of Q-S3-12 (a)). (a) Lift it in S4: the pass
+  walks a loop with a constant count K (a `natLe` guard, K up to a cap)
+  K times, so a list walk in the loop gets the bound of each run; one
+  unit (U5), about 120 C lines. (b) Keep the HOST-LIMIT after S4, with
+  no slice named. (c) Length threading (Q-S3-12 (b)): the lowering keeps
+  the length of each list in a local.
+- Q-S4-4, RULED (a) by the USER on 2026-12-01: the budget in eval.
+  (a) `langc eval` stays budget-free and never gives `Underfunded`. The
+  differential runs the Wasm with the budget 2^64 - 1, and node rows
+  test status 2 at the budgets B - 1 and B. (b) `langc eval --budget N`
+  takes the bound from the lowering and prints `underfunded NEED`; the
+  differential runs each case at two budgets.
+- Q-S4-5, RULED (a) by the USER on 2026-12-01 (asked after the first
+  S4 PLAN edit): the `Entry A` result ABI. `src/front/lower.c` refuses
+  each run-time Entry value with `REFUSE_ENTRY` ("the entry ABI comes in
+  S4"). (a) Lower it in S4 (row U3b): an entry that returns `Entry A`
+  gives (0, v) for `ok v`, (1, c) for `refused c` and (2, n) for
+  `underfunded n`; `REFUSE_ENTRY` stays only for an Entry value that is
+  not the result of an entry; about 80 C lines. (b) Keep `REFUSE_ENTRY`
+  as a HOST-LIMIT after S4; U6 changes its message.
