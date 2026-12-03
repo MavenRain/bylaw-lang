@@ -56,4 +56,12 @@ that refers to an index. The index erases on Wasm.
 
 The refusal mutants are in `test/check/`: R1 `data.lang`, R2 `axiom.lang`,
 R3 `rec.lang`, R4 `core-name.lang`. `test/check/expect.txt` gives the code
-for each mutant.
+for each mutant. S5 adds `REFUSE_GOV`: the 11 bad chains in `test/gov/`
+are its mutants (`docs/host/README.md`, section Governance).
+
+The governance declarations `constitution` and `amendment` (S5) are not
+type formers. The checker checks the chain (`REFUSE_GOV`), and a
+program reads the last verified link with `govEpoch`, `govRuleset` and
+`govParam`. On Wasm these readers read the governance slot at linear
+memory 0 to 2231 (`docs/host/README.md`, sections Governance and Wasm
+layout).

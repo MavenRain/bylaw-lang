@@ -13,6 +13,7 @@
 
 #include "front/ast.h"
 #include "front/base.h"
+#include "front/gov.h"
 
 #define EVAL_DEPTH_LIMIT 2000u
 #define EVAL_FUEL_STEPS 20000000u
@@ -110,7 +111,10 @@ typedef enum {
   OP_G1_OF,
   OP_G1_X,
   OP_G1_Y,
-  OP_G1_GEN
+  OP_G1_GEN,
+  OP_GOV_EPOCH,
+  OP_GOV_RULESET,
+  OP_GOV_PARAM
 } Op;
 
 /* The instance of pure, map, bind and filter (formers F5 and F8). */
@@ -240,6 +244,8 @@ typedef struct {
   uint32_t ctor_cap;
   unsigned depth;
   uint64_t fuel;
+  GovActive gov;
+  int gov_snapshot;
 } Machine;
 
 /* Each function returns NULL (or 0) after a diagnostic. A NULL input gives a

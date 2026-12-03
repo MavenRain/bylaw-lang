@@ -42,6 +42,7 @@ the rule table; `src/front/check.c`, the program walk):
 | R2 | an `axiom` declaration | `REFUSE_AXIOM` |
 | R3 | `def rec`, or a definition that uses itself or a later definition | `REFUSE_REC` |
 | R4 | a core name, a domain name, a reserved name (`Bool`, `Text`) or a repeated name | `REFUSE_NAME` |
+| G1 to G12 | a bad `constitution` or `amendment` chain: `t < 2`, `t > n`, `2 * t <= n`, `n > 64`, more than 256 links, a bad or repeated key, an unknown rule set, a skipped or repeated epoch, a bad signature (S5) | `REFUSE_GOV` |
 
 The lexer also refuses `"` (the language has no text type) and a Nat
 literal above 2^64 - 1. Thus a program cannot add a data type, an unproved
@@ -61,7 +62,13 @@ Today it holds the kit sample. The S1 units replace it:
 `U256`, `Addr` and `Map K V` are core types in C (U1, U2), not families.
 The limits of restrict-lang (`capN`, `capCN`, `lockD`, `regD`) are words
 of the state, not definitions (restrict-lang `SPEC.md` section 6). The
-constitution record of `docs/PLAN.md` section 4 comes in S5.
+constitution record of `docs/PLAN.md` section 4 is opt-in (S5, Q-S5-1
+(a)): a program has one top-level `constitution` declaration and a
+chain of `amendment` declarations. Each amendment holds the next
+constitution and an RFC 9591 `FROST(secp256k1, SHA-256)` signature
+over `amend_msg` under the group key of the previous link. The checker
+refuses a bad chain with `REFUSE_GOV` (`docs/host/README.md`, section
+Governance). A program with no `constitution` is not governed.
 
 ## 3. Type formers
 
@@ -148,8 +155,9 @@ no-overflow or bound obligation, or it refuses with `REFUSE_TRAP` (S2 U5).
 | `zkSignAt`, `zkVerifyAt` | `zkSignAt ring x w m : Option (List U256)`; `zkVerifyAt ring w m sig : Flag` | The bLSAG ring signature with context `w`. `zkSignAt` gives `some` only for 0 < x < r and xG in the ring (restrict-lang traps). |
 | `issue`, `register` | entries | `issue` writes a ring slot and records `Issued`. A class at or above 2^255 gives `refused 2` from `issue` and has an empty ring. `register` checks a credential with `zkVerifyAt` and sets `used`, `clsOf` and `expires` (`now + regD` under `natAddOk`; the false branch gives `refused 2`). |
 | `isVerified` | `(env : Env) -> (s : State) -> (w : Addr) -> Flag` | `now < expires s w`. |
-| `setCapN`, `setCapCN`, `setLockD`, `setRegD`, `setIssuer`, `setPass` | `State -> ... -> State` | Each changes one word of the state. In S5 an amendment applies them. `withGov` drops (DAO). |
+| `setCapN`, `setCapCN`, `setLockD`, `setRegD`, `setIssuer`, `setPass` | `State -> ... -> State` | Each changes one word of the state. An S5 amendment does not call them: it changes the rule set and the parameters that `govRuleset` and `govParam` read. `withGov` drops (DAO). |
 | `active` | `Charter -> RuleSet` | The fold of the charter history (U8, trimmed). |
+| `govEpoch`, `govRuleset`, `govParam` | `govEpoch : Nat`; `govRuleset : Nat`; `govParam : Nat -> U256` | The active constitution (S5, Q-S5-3 (a)). `langc eval` reads the last verified link of the chain; on Wasm they read the governance slot. A parameter index at or above the parameter count gives `0u`. |
 | `natAdd`, `natMul` | `Nat -> Nat -> Nat` | Host operations. The checker refuses each one that can overflow u64 (`REFUSE_TRAP`, `docs/PLAN.md` section 2, T-1). It checks bodies and the original terms of types, including binder annotations. The refusal line is `langc: REFUSE_TRAP: DEF: OP: open: HINT`; `langc obligations FILE` reports each open obligation with its fix hint. |
 
 Dropped (`docs/PLAN.md` section 3): `bindToken`, `unbindToken`,
@@ -210,7 +218,16 @@ until S6 (Q-S3-15 (a)), a run-time map with `REFUSE_MAP`, an `elim` on a
 run-time value with `REFUSE_ELIM` and a non-result `Entry` value at run
 time with `REFUSE_ENTRY` (HOST-LIMIT; S4 U3b, Q-S4-5 (a)).
 
-The exports of `docs/PLAN.md` section 5 come in S5 and S6.
+A governed module (S5, Q-S5-2 (a)) keeps the active constitution in a
+governance slot at linear memory 0 to 2231, from Section 11 data
+segment 0, before the per-call heap (13992). It embeds a zero-trap Wasm
+MVP RFC 9591 `FROST(secp256k1, SHA-256)` verifier and exports `amend`
+(`() -> (i64, i64)`), `amend_buf` (the 2224-byte packet at 9272) and
+`amend$cost` (13406 IR steps, call depth 6). `amend` returns `(0, E)`
+for the new epoch E, `(1, c)` for a failed check c in 1 to 8, or `(2,
+13406)` when underfunded (`docs/host/README.md`, section Governance).
+A module that is not governed is byte-identical to its S4 module. The
+other exports of `docs/PLAN.md` section 5 come in later slices.
 
 ## 8. Host and target
 
@@ -232,7 +249,10 @@ There is no axiom report, because a program cannot declare an axiom (R2).
 S3 adds the opcode scan of `docs/PLAN.md` section 2. S4 adds the `langc
 cost` bound checks, the `NAME$cost` ABI global checks, the
 `env.budget_left` underfunded rows, the `Entry A` status rows and the
-`--meter` bound check (0 cases over bound).
+`--meter` bound check (0 cases over bound). S5 adds the `langc frost`
+rows, the governance chains, the governed reader rows, the Wasm
+verifier vectors and the `amend` rows (`docs/host/README.md`, section
+Gate).
 
 ## 9. Open items
 
@@ -248,13 +268,15 @@ plan has the USER answers verbatim.
   the prologue constant, 1 plus 1 for each parameter). Done in S4
   (`langc cost`, `--meter`, `NAME$cost`, `env.budget_left`).
 - O3. The floor on t. RULED 2026-11-23 (USER): t > n / 2 (Q-S1-3 (a)).
-  Slice S5.
+  Done in S5 (`REFUSE_GOV`: `2 <= t <= n`, `2 * t > n`, `n <= 64`;
+  Q-S5-5 (a)).
 - O4. What `amend` can change. RULED 2026-11-23 (USER): the rule sets
   and parameters in the artifact; new code needs a new artifact whose
-  chain extends the stored epoch (Q-S1-4 (a)). Slice S5.
+  chain extends the stored epoch (Q-S1-4 (a)). Done in S5 (the `amend`
+  export).
 - O5. Key generation and signing. RULED 2026-11-23 (USER): `langc`
-  subcommands in C, tested with the RFC 9591 vectors (Q-S1-5 (a)). Slice
-  S5.
+  subcommands in C, tested with the RFC 9591 vectors (Q-S1-5 (a)). Done
+  in S5 (`langc frost`, Q-S5-4 (a)).
 - O6. The x402 endpoint. RULED 2026-11-23 (USER): a native `langc serve`
   that TinyCC builds (Q-S1-6 (a)). The prices, the payee address and the
   facilitator: pending USER data. Slice S9.
@@ -271,5 +293,6 @@ plan has the USER answers verbatim.
 
 The slices S1 to S9 of `docs/PLAN.md` section 7 are the milestones.
 
-Status 2026-11-23: S1 is open. The USER ruled O1 to O9. The port of the
-base signature to the front end has not started.
+Status 2026-12-03: the USER ruled O1 to O9. S1 to S4 are committed
+(f88141a). S5 (governance) is built and gated and waits for the USER
+commit. S6 is next.

@@ -81,7 +81,8 @@ typedef enum {
   RULE_KMAP_GET,
   RULE_KMAP_SET,
   RULE_CODE,
-  RULE_ENTRY
+  RULE_ENTRY,
+  RULE_GOV
 } Rule;
 
 typedef struct {
@@ -172,7 +173,10 @@ static const Builtin BUILTINS[] = {
   {"Map", 2, RULE_KMAP, OP_KMAP, OP_NAT, 0},
   {"mapEmpty", 0, RULE_EMPTY, OP_KMAP_OF, OP_KMAP, 0},
   {"mapGet", 2, RULE_KMAP_GET, OP_KMAP_GET, OP_KMAP, 0},
-  {"mapSet", 3, RULE_KMAP_SET, OP_KMAP_SET, OP_KMAP, 0}
+  {"mapSet", 3, RULE_KMAP_SET, OP_KMAP_SET, OP_KMAP, 0},
+  {"govEpoch", 0, RULE_GOV, OP_GOV_EPOCH, OP_NAT, 0},
+  {"govRuleset", 0, RULE_GOV, OP_GOV_RULESET, OP_NAT, 0},
+  {"govParam", 1, RULE_GOV, OP_GOV_PARAM, OP_U256, 0}
 };
 
 #define BUILTIN_COUNT ((uint32_t)(sizeof BUILTINS / sizeof BUILTINS[0]))
@@ -1181,6 +1185,24 @@ static const Core *kmap_access(Call *k, int set) {
   return core_op(c, k->b->op, 0, 0, args, set ? 4u : 3u);
 }
 
+/* S5 U3b: a governance reader needs a constitution. resolve_head and rule_gov
+   both refuse with this one diagnostic. */
+static int gov_refuse(Checker *c, const char *name) {
+  return FAIL(c, "REFUSE_GOV", "%s requires a constitution; add a constitution declaration", name);
+}
+
+/* S5 U3b (Q-S5-3 (a)): govEpoch : Nat, govRuleset : Nat, govParam : Nat -> U256. */
+static const Core *rule_gov(Call *k) {
+  Checker *c = k->c;
+  if (!c->m->gov.governed)
+    return nul(gov_refuse(c, k->b->name));
+  k->type = tyop(c, k->b->result, 0, NULL, NULL, NULL);
+  if (k->b->arity == 0u)
+    return op3(c, k->b->op, 0, 0, NULL, NULL, NULL);
+  const Core *idx = check(c, k->args[0], nat_type(c));
+  return op3(c, k->b->op, 0, 1, idx, NULL, NULL);
+}
+
 static const Core *rule(Call *k) {
   switch (k->b->rule) {
   case RULE_TYPE0:
@@ -1261,6 +1283,8 @@ static const Core *rule(Call *k) {
     return rule_code(k);
   case RULE_ENTRY:
     return rule_entry(k);
+  case RULE_GOV:
+    return rule_gov(k);
   }
   return NULL;
 }
@@ -1386,7 +1410,11 @@ static int resolve_head(Checker *c, const Term *head, Head *h) {
   h->kind = HEAD_TERM;
   if (head->kind != TERM_VAR || find_local(c, head->name) != NULL || find_def(c->m, head->name) != NO_DEF)
     return 1;
-  return find_known(c, head->name, h) ? 1 : unknown_name(c, head->name);
+  if (!find_known(c, head->name, h))
+    return unknown_name(c, head->name);
+  if (h->kind == HEAD_BUILTIN && h->builtin->rule == RULE_GOV && !c->m->gov.governed)
+    return gov_refuse(c, h->builtin->name);
+  return 1;
 }
 
 static uint32_t known_arity(const Checker *c, const Head *h) {
@@ -1666,6 +1694,8 @@ static const char *name_owner(const Checker *c, const char *name) {
       return "a reserved name";
   }
   for (i = 0; i < BUILTIN_COUNT; i++) {
+    if (BUILTINS[i].rule == RULE_GOV && !m->gov.governed)
+      continue;
     if (strcmp(BUILTINS[i].name, name) == 0)
       return "a core name";
   }
@@ -2042,7 +2072,7 @@ static int check_rules(Checker *c, const Decl *d) {
   char *source;
   Text t = {NULL, 0, 0};
   TokenList toks = {0};
-  DeclList list = {NULL, 0, 0};
+  DeclList list = {NULL, 0, 0, NULL, 0, 0};
   size_t i;
   source = arena_alloc(m->arena, size);
   if (source == NULL)
@@ -2097,6 +2127,8 @@ int check_program(Arena *arena, const DeclList *decls, Machine *m, Diag *diag) {
   m->arena = arena;
   m->diag = diag;
   m->fuel = EVAL_FUEL_STEPS;
+  if (decls->gov_count > 0u && !gov_check(decls->gov, decls->gov_count, &m->gov, diag))
+    return 0;
   /* A rules form with K rules elaborates to RULES_HELPERS + 2K + 4
      definitions (restrict-lang S4). */
   for (i = 0; i < decls->count; i++) {
@@ -2288,14 +2320,21 @@ int eval_command(Machine *m, const char *name, char *const *args, int arg_count,
     diag_fail(m->diag, "EVAL_ENTRY", name, "no definition has this name");
     return 1;
   }
+  int is_entry = entry_of(m, m->defs[d].type, &entry);
+  /* Type checking leaves governance reads symbolic. Recompute cached definitions for eval. */
+  if (m->gov.governed && !m->gov_snapshot) {
+    for (i = 0; i < m->def_count; i++)
+      m->defs[i].value = NULL;
+    m->gov_snapshot = 1;
+  }
   v = def_value(m, d);
   if (v == NULL)
     return 1;
-  if (!entry_of(m, m->defs[d].type, &entry) && arg_count != 0) {
+  if (!is_entry && arg_count != 0) {
     diag_fail(m->diag, "EVAL_ARGS", name, "the definition is not an entry, so it takes no arguments");
     return 2;
   }
-  if (!entry_of(m, m->defs[d].type, &entry))
+  if (!is_entry)
     return print_normal(m, name, v, out);
   if ((uint32_t)arg_count != entry.param_count) {
     diag_fail(m->diag, "EVAL_ARGS", name, "the entry takes %u arguments, found %d", entry.param_count, arg_count);

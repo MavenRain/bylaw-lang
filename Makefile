@@ -3,10 +3,10 @@ TCC ?= tcc
 CC ?= cc
 CFLAGS = -std=c99 -Wall -Werror -Isrc
 CLANG_FLAGS = -std=c99 -Wall -Wextra -Wswitch-enum -Werror -fsyntax-only -Isrc
-FRONT = src/front/base.c src/front/lexer.c src/front/u256.c src/front/keccak.c src/front/bn254.c src/front/blsag.c src/front/parser.c src/front/front.c src/front/eval.c src/front/check.c src/front/lower.c
-TARGET = src/wasm.c src/scan.c
-SRC = src/main.c src/bound.c $(FRONT) $(TARGET)
-FRONT_TOOL = test/fronttool.c $(filter-out src/front/front.c src/front/lower.c,$(FRONT))
+FRONT = src/front/base.c src/front/lexer.c src/front/u256.c src/front/keccak.c src/front/sha256.c src/front/bn254.c src/front/secp256k1.c src/front/frost.c src/front/gov.c src/front/blsag.c src/front/parser.c src/front/front.c src/front/eval.c src/front/check.c src/front/lower.c
+TARGET = src/wasm.c src/wasm_frost.c src/scan.c
+SRC = src/main.c src/bound.c src/front/frost_cli.c $(FRONT) $(TARGET)
+FRONT_TOOL = test/fronttool.c src/wasm_frost.c $(filter-out src/front/front.c src/front/lower.c,$(FRONT))
 HEADERS = $(wildcard src/*.h src/front/*.h)
 
 .PHONY: build check check-clang clean

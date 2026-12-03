@@ -29,6 +29,8 @@ static const struct {
   {"state", TOK_KW_STATE},
   {"event", TOK_KW_EVENT},
   {"rules", TOK_KW_RULES},
+  {"constitution", TOK_KW_CONSTITUTION},
+  {"amendment", TOK_KW_AMENDMENT},
 };
 
 const char *tok_kind_name(TokKind kind) {
@@ -55,6 +57,9 @@ const char *tok_kind_name(TokKind kind) {
     case TOK_KW_STATE: return "'state'";
     case TOK_KW_EVENT: return "'event'";
     case TOK_KW_RULES: return "'rules'";
+    case TOK_BYTES: return "a byte string literal";
+    case TOK_KW_CONSTITUTION: return "'constitution'";
+    case TOK_KW_AMENDMENT: return "'amendment'";
   }
   return "a token";
 }
@@ -165,6 +170,11 @@ static int lex_hex(Lexer *lx) {
   advance(lx, suffix ? 1u : 0u);
   if (is_ident_char(peek(lx, 0))) {
     return diag_fail(lx->diag, "LEX_CHAR", NULL, "%s:%d:%d: a letter follows a hex literal", lx->source, lx->line, lx->col);
+  }
+  if (!suffix && (digits == 66u || digits == 130u)) {
+    Token *tok = push(lx, TOK_BYTES, start, line, col);
+    tok->nat = digits / 2u;
+    return 1;
   }
   if (suffix ? digits == 0 || digits > 64 : digits != 40) {
     return diag_fail(lx->diag, "LEX_HEX", NULL, "%s:%d:%d: a hex literal is 0x, 1 to 64 hex digits and u (a U256), or 0x and 40 hex digits (an Addr); found %u hex digits", lx->source, line, col, (unsigned)digits);

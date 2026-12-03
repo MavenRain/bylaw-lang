@@ -36,7 +36,8 @@ static const char *const OP_NAMES[] = {
   [OP_ZK_KEY] = "zkKey", [OP_ZK_HP_AT] = "zkHpAt", [OP_ZK_SIGN_AT] = "zkSignAt", [OP_ZK_VERIFY_AT] = "zkVerifyAt",
   [OP_G1] = "G1", [OP_G1_OF] = "g1Of", [OP_G1_X] = "g1X", [OP_G1_Y] = "g1Y", [OP_G1_GEN] = "g1Gen",
   [OP_KMAP] = "Map", [OP_KMAP_OF] = "mapOf", [OP_KMAP_GET] = "mapGet", [OP_KMAP_SET] = "mapSet",
-  [OP_ENTRY] = "Entry", [OP_OK] = "ok", [OP_REFUSED] = "refused", [OP_UNDERFUNDED] = "underfunded", [OP_ENTRY_ELIM] = "entry"
+  [OP_ENTRY] = "Entry", [OP_OK] = "ok", [OP_REFUSED] = "refused", [OP_UNDERFUNDED] = "underfunded", [OP_ENTRY_ELIM] = "entry",
+  [OP_GOV_EPOCH] = "govEpoch", [OP_GOV_RULESET] = "govRuleset", [OP_GOV_PARAM] = "govParam"
 };
 
 /* The number of arguments of each operation. VARIES: it comes from the
@@ -61,7 +62,8 @@ static const unsigned char OP_ARITY[] = {
   [OP_ZK_KEY] = 1, [OP_ZK_HP_AT] = 2, [OP_ZK_SIGN_AT] = 4, [OP_ZK_VERIFY_AT] = 4,
   [OP_G1] = 0, [OP_G1_OF] = 2, [OP_G1_X] = 1, [OP_G1_Y] = 1, [OP_G1_GEN] = 0,
   [OP_KMAP] = 2, [OP_KMAP_OF] = VARIES, [OP_KMAP_GET] = 3, [OP_KMAP_SET] = 4,
-  [OP_ENTRY] = 1, [OP_OK] = 1, [OP_REFUSED] = 1, [OP_UNDERFUNDED] = 1, [OP_ENTRY_ELIM] = 4
+  [OP_ENTRY] = 1, [OP_OK] = 1, [OP_REFUSED] = 1, [OP_UNDERFUNDED] = 1, [OP_ENTRY_ELIM] = 4,
+  [OP_GOV_EPOCH] = 0, [OP_GOV_RULESET] = 0, [OP_GOV_PARAM] = 1
 };
 
 typedef enum {
@@ -1509,6 +1511,20 @@ static const Value *reduce_op(Machine *m, Op op, uint32_t inst, uint32_t field, 
     return ev_g1_part(m, op, a, n);
   case OP_G1_GEN:
     return ev_g1_words(m, 1u, 2u);
+  case OP_GOV_EPOCH:
+    if (!m->gov_snapshot)
+      return val_op(m, VAL_STUCK, op, 0, 0, a, n);
+    return val_nat(m, m->gov.epoch);
+  case OP_GOV_RULESET:
+    if (!m->gov_snapshot)
+      return val_op(m, VAL_STUCK, op, 0, 0, a, n);
+    return val_nat(m, m->gov.ruleset);
+  case OP_GOV_PARAM: {
+    U256 zero = {{0, 0, 0, 0}};
+    if (!m->gov_snapshot || a[0]->kind != VAL_NAT)
+      return val_op(m, VAL_STUCK, op, 0, 0, a, n);
+    return word_value(m, a[0]->nat < m->gov.param_count ? &m->gov.params[a[0]->nat] : &zero);
+  }
   case OP_FLAG_IF:
     return reduce_flag_if(m, a, n);
   case OP_PROJ:

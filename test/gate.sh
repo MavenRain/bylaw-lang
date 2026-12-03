@@ -2,6 +2,11 @@
 # The kit gate. `make check` runs it from the kit directory after the build.
 set -eu
 fail=0
+
+# Print "same" when the module memory minimum equals its maximum, else both values.
+gate_mem_same() {
+  wasm-objdump -x "$1" | awk '$2 == "memory[0]" && $3 == "pages:" { r = (substr($4, 9) == substr($5, 5)) ? "same" : $4 " " $5; print r }'
+}
 count=0
 for prog in examples/*.lang; do
   out=$(build/langc check "$prog" 2>&1) || true
@@ -289,7 +294,7 @@ for f in examples/*.lang test/ir/spine.lang test/ir/lazy.lang test/ir/proof-trap
     continue
   fi
   # S3 U4 (T-4): the memory does not grow: its minimum is its maximum.
-  mem=$(wasm-objdump -x "$w" | awk '$2 == "memory[0]" && $3 == "pages:" { r = (substr($4, 9) == substr($5, 5)) ? "same" : $4 " " $5; print r }')
+  mem=$(gate_mem_same "$w")
   [ "$mem" = "same" ] || { echo "FAIL wasm $f: memory minimum and maximum: want the same, got $mem"; fail=$((fail + 1)); }
   status=0
   build/langc scan "$w" >"$tmp/scan.out" 2>"$tmp/w.err" || status=$?
@@ -569,6 +574,352 @@ for f in examples/*.lang test/ir/spine.lang test/ir/lazy.lang test/ir/proof-trap
 done
 rm -rf "$mt"
 echo "metered: $metered cases, $over over bound"
+
+# S5 U2: `langc frost` end-to-end CLI checks (RFC 9591 verify, deterministic
+# --seed, OS entropy, amend-msg, 2-of-3 sign/aggregate/verify and refusals).
+ft=${TMPDIR:-/tmp}/langc-frost.$$
+mkdir -p "$ft"
+frost_cli_n=0
+e5_gpk=02f37c34b66ced1fb51c34a90bdae006901f10625cc06c4f64663b0eae87d87b4f
+e5_sig=0205b6d04d3774c8929413e3c76024d54149c372d57aae62574ed74319b5ea14d0c65dde8492a7471437e6c2fe3da49b90d23f642b5c6dbe7e36089f096dd97324
+got=$(build/langc frost verify --group-pk "$e5_gpk" --msg 74657374 --sig "$e5_sig") || got=ERR
+[ "$got" = "ok" ] || { echo "FAIL frost verify E5: got '$got'"; fail=$((fail + 1)); }
+frost_cli_n=$((frost_cli_n + 1))
+
+status=0
+build/langc frost verify --group-pk "$e5_gpk" --msg 74657375 --sig "$e5_sig" >/dev/null 2>"$ft/err" || status=$?
+[ "$status" -eq 1 ] || { echo "FAIL frost verify bad msg: want exit 1, got $status"; fail=$((fail + 1)); }
+frost_cli_n=$((frost_cli_n + 1))
+
+# Deterministic --seed keygen produces identical output on repeat.
+build/langc frost keygen --t 2 --n 3 --seed 0102030405060708 >"$ft/k0.txt" 2>"$ft/err" || { echo "FAIL frost keygen: $(head -n 1 "$ft/err")"; fail=$((fail + 1)); }
+build/langc frost keygen --t 2 --n 3 --seed 0102030405060708 >"$ft/k0b.txt" 2>"$ft/err" || { echo "FAIL frost keygen repeat: $(head -n 1 "$ft/err")"; fail=$((fail + 1)); }
+cmp -s "$ft/k0.txt" "$ft/k0b.txt" || { echo "FAIL frost keygen --seed not deterministic"; fail=$((fail + 1)); }
+frost_cli_n=$((frost_cli_n + 1))
+
+# OS-entropy keygen (no --seed) produces distinct keys on two calls.
+build/langc frost keygen --t 2 --n 3 >"$ft/kr1.txt" 2>"$ft/err" || { echo "FAIL frost keygen os 1: $(head -n 1 "$ft/err")"; fail=$((fail + 1)); }
+build/langc frost keygen --t 2 --n 3 >"$ft/kr2.txt" 2>"$ft/err" || { echo "FAIL frost keygen os 2: $(head -n 1 "$ft/err")"; fail=$((fail + 1)); }
+if cmp -s "$ft/kr1.txt" "$ft/kr2.txt"; then
+  echo "FAIL frost keygen OS entropy produced identical keys"
+  fail=$((fail + 1))
+fi
+frost_cli_n=$((frost_cli_n + 1))
+
+# amend-msg (genesis constitution hash, epoch 1 amend-msg, and direct mode match).
+fgpk=$(awk '$1 == "group_pk" { print $2 }' "$ft/k0.txt")
+fsk1=$(awk '$1 == "share" && $2 == 1 { print $3 }' "$ft/k0.txt")
+fsk3=$(awk '$1 == "share" && $2 == 3 { print $3 }' "$ft/k0.txt")
+build/langc frost amend-msg --epoch 0 --t 2 --n 3 --group-pk "$fgpk" --members "$ft/k0.txt" --ruleset 0 >"$ft/g0.txt" 2>"$ft/err" || { echo "FAIL frost amend-msg g0: $(head -n 1 "$ft/err")"; fail=$((fail + 1)); }
+fch0=$(awk '$1 == "constitution_hash" { print $2 }' "$ft/g0.txt")
+fp0=000000000000000000000000000000000000000000000000000000000000002a
+build/langc frost amend-msg --prev "$fch0" --epoch 1 --t 2 --n 3 --group-pk "$fgpk" --members "$ft/k0.txt" --ruleset 1 --param "$fp0" >"$ft/a1.txt" 2>"$ft/err" || { echo "FAIL frost amend-msg a1: $(head -n 1 "$ft/err")"; fail=$((fail + 1)); }
+fch1=$(awk '$1 == "constitution_hash" { print $2 }' "$ft/a1.txt")
+fam1=$(awk '$1 == "amend_msg" { print $2 }' "$ft/a1.txt")
+fam1_dir=$(build/langc frost amend-msg --prev "$fch0" --epoch 1 --next "$fch1" | awk '$1 == "amend_msg" { print $2 }')
+[ -n "$fam1" ] && [ "$fam1" = "$fam1_dir" ] || { echo "FAIL frost amend-msg direct mismatch: '$fam1' vs '$fam1_dir'"; fail=$((fail + 1)); }
+frost_cli_n=$((frost_cli_n + 1))
+
+# Round 1 (commit with --seed and OS entropy), Round 2 (sign), aggregate (--members), verify.
+build/langc frost commit --id 1 --share "$fsk1" --seed 11111111 >"$ft/c1.txt" 2>"$ft/err" || { echo "FAIL frost commit 1"; fail=$((fail + 1)); }
+build/langc frost commit --id 3 --share "$fsk3" >"$ft/c3.txt" 2>"$ft/err" || { echo "FAIL frost commit 3"; fail=$((fail + 1)); }
+# Feed commitments in reverse order (3 then 1) to verify CLI sorting.
+awk '$1 == "commit"' "$ft/c3.txt" "$ft/c1.txt" >"$ft/commits.txt"
+fhn1=$(awk '$1 == "hiding_nonce" { print $2 }' "$ft/c1.txt")
+fbn1=$(awk '$1 == "binding_nonce" { print $2 }' "$ft/c1.txt")
+fhn3=$(awk '$1 == "hiding_nonce" { print $2 }' "$ft/c3.txt")
+fbn3=$(awk '$1 == "binding_nonce" { print $2 }' "$ft/c3.txt")
+build/langc frost sign --id 1 --share "$fsk1" --group-pk "$fgpk" --hiding-nonce "$fhn1" --binding-nonce "$fbn1" --msg "$fam1" --commits "$ft/commits.txt" >"$ft/s1.txt" 2>"$ft/err" || { echo "FAIL frost sign 1: $(head -n 1 "$ft/err")"; fail=$((fail + 1)); }
+build/langc frost sign --id 3 --share "$fsk3" --group-pk "$fgpk" --hiding-nonce "$fhn3" --binding-nonce "$fbn3" --msg "$fam1" --commits "$ft/commits.txt" >"$ft/s3.txt" 2>"$ft/err" || { echo "FAIL frost sign 3: $(head -n 1 "$ft/err")"; fail=$((fail + 1)); }
+cat "$ft/s1.txt" "$ft/s3.txt" >"$ft/shares.txt"
+fsig=$(build/langc frost aggregate --group-pk "$fgpk" --msg "$fam1" --commits "$ft/commits.txt" --shares "$ft/shares.txt" --members "$ft/k0.txt" | awk '$1 == "sig" { print $2 }')
+got=$(build/langc frost verify --group-pk "$fgpk" --msg "$fam1" --sig "$fsig") || got=ERR
+[ "$got" = "ok" ] || { echo "FAIL frost e2e verify: got '$got'"; fail=$((fail + 1)); }
+frost_cli_n=$((frost_cli_n + 1))
+
+# Tampered signature share refused with identifiable abort (FROST_BAD_SHARE).
+awk '{ print "sig_share", $2, "0000000000000000000000000000000000000000000000000000000000000001" }' "$ft/s3.txt" >"$ft/bad_s3.txt"
+cat "$ft/s1.txt" "$ft/bad_s3.txt" >"$ft/bad_shares.txt"
+status=0
+build/langc frost aggregate --group-pk "$fgpk" --msg "$fam1" --commits "$ft/commits.txt" --shares "$ft/bad_shares.txt" --members "$ft/k0.txt" >/dev/null 2>"$ft/err" || status=$?
+first=$(head -n 1 "$ft/err")
+case "$status:$first" in
+  '1:langc: FROST_BAD_SHARE:'*'participant 3') ;;
+  *) echo "FAIL frost bad share: want exit 1 FROST_BAD_SHARE participant 3, got $status: $first"; fail=$((fail + 1)) ;;
+esac
+frost_cli_n=$((frost_cli_n + 1))
+
+# Tampered aggregated signature refused by verify (exit 1).
+fbad_sig=0200000000000000000000000000000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000001
+status=0
+build/langc frost verify --group-pk "$fgpk" --msg "$fam1" --sig "$fbad_sig" >/dev/null 2>"$ft/err" || status=$?
+[ "$status" -eq 1 ] || { echo "FAIL frost verify bad sig: want exit 1, got $status"; fail=$((fail + 1)); }
+frost_cli_n=$((frost_cli_n + 1))
+
+# Unknown subcommand returns usage exit 2.
+status=0
+build/langc frost bogus >/dev/null 2>"$ft/err" || status=$?
+[ "$status" -eq 2 ] || { echo "FAIL frost bogus: want exit 2, got $status"; fail=$((fail + 1)); }
+frost_cli_n=$((frost_cli_n + 1))
+
+rm -rf "$ft"
+echo "frost cli: $frost_cli_n rows checked"
+
+# S5 U3: compile-time governance chain checks and eval readers (test/gov/).
+gt=$(mktemp -d "${TMPDIR:-/tmp}/langc-gov.XXXXXX")
+gov_total=0
+gov_bad=0
+gov_eval() {
+  gfile="$1"; gname="$2"; gwant="$3"
+  status=0
+  got=$(build/langc eval "$gfile" "$gname" 2>"$gt/err") || status=$?
+  if [ "$status" -ne 0 ] || [ "$got" != "$gwant" ] || [ -s "$gt/err" ]; then
+    echo "FAIL gov eval $gfile $gname: want $gwant, got exit $status: $got $(head -n 1 "$gt/err")"
+    fail=$((fail + 1))
+  fi
+}
+for prog in test/gov/ok-*.lang; do
+  out=$(build/langc check "$prog" 2>&1) || true
+  gov_total=$((gov_total + 1))
+  if [ "$out" != "ok" ]; then
+    echo "FAIL gov $prog: $out"
+    fail=$((fail + 1))
+  fi
+done
+gov_eval test/gov/ok-genesis.lang epochNow 0
+gov_eval test/gov/ok-genesis.lang rulesNow 0
+gov_eval test/gov/ok-genesis.lang p0 100u
+gov_eval test/gov/ok-genesis.lang p9 0u
+gov_eval test/gov/ok-switch.lang epochNow 1
+gov_eval test/gov/ok-switch.lang rulesNow 1
+gov_eval test/gov/ok-switch.lang p0 100u
+gov_eval test/gov/ok-switch.lang p9 0u
+gov_eval test/gov/ok-param.lang epochNow 1
+gov_eval test/gov/ok-param.lang rulesNow 0
+gov_eval test/gov/ok-param.lang p0 200u
+gov_eval test/gov/ok-param.lang p9 0u
+gov_eval test/gov/ok-rekey.lang epochNow 1
+gov_eval test/gov/ok-rekey.lang rulesNow 0
+gov_eval test/gov/ok-rekey.lang p0 100u
+gov_eval test/gov/ok-rekey.lang p9 0u
+gov_eval test/gov/ok-chain.lang epochNow 3
+gov_eval test/gov/ok-chain.lang rulesNow 2
+gov_eval test/gov/ok-chain.lang p0 400u
+gov_eval test/gov/ok-chain.lang p9 0u
+
+cat test/gov/ok-genesis.lang >"$gt/epoch-proof.lang"
+cat >>"$gt/epoch-proof.lang" <<'EOF'
+
+def snapshot : Nat := govEpoch
+def epochZero : Eq Nat snapshot 0 := refl
+EOF
+status=0
+build/langc check "$gt/epoch-proof.lang" > /dev/null 2>"$gt/err" || status=$?
+if [ "$status" -ne 1 ] || ! rg -q '^langc: TYPE_REFL: epochZero:' "$gt/err"; then
+  echo "FAIL gov epoch proof: want exit 1 TYPE_REFL, got exit $status: $(head -n 1 "$gt/err")"
+  fail=$((fail + 1))
+fi
+
+for prog in test/gov/bad-*.lang; do
+  status=0
+  build/langc check "$prog" 2>"$gt/err" >/dev/null || status=$?
+  first=$(head -n 1 "$gt/err")
+  gov_total=$((gov_total + 1))
+  gov_bad=$((gov_bad + 1))
+  case "$status:$first" in
+    '1:langc: REFUSE_GOV: '*) ;;
+    *) echo "FAIL gov $prog: want exit 1 REFUSE_GOV, got exit $status: $first"; fail=$((fail + 1)) ;;
+  esac
+  base=${prog##*/}
+  want_sub=""
+  case "$base" in
+    bad-sig.lang) want_sub="invalid FROST signature" ;;
+    bad-skip.lang) want_sub="expected 1" ;;
+    bad-replay.lang) want_sub="expected 2" ;;
+    bad-half.lang) want_sub="strict majority" ;;
+    bad-t1.lang) want_sub="below 2" ;;
+    bad-tn.lang) want_sub="exceeds member count" ;;
+    bad-point.lang) want_sub="invalid member" ;;
+    bad-dup.lang) want_sub="duplicate member" ;;
+    bad-ruleset.lang) want_sub="out of range" ;;
+    bad-orphan.lang) want_sub="amendment without constitution" ;;
+    bad-signer.lang) want_sub="invalid FROST signature" ;;
+  esac
+  if [ -n "$want_sub" ] && ! rg -q -F "$want_sub" "$gt/err"; then
+    echo "FAIL gov $base: expected '$want_sub' in: $first"
+    fail=$((fail + 1))
+  fi
+done
+
+# Non-governed programs using governance readers refuse with REFUSE_GOV.
+for expr in 'def e : Nat := govEpoch' 'def r : Nat := govRuleset' 'def p : U256 := govParam 0'; do
+  printf '%s
+' "$expr" >"$gt/nongov.lang"
+  status=0
+  build/langc check "$gt/nongov.lang" 2>"$gt/err" >/dev/null || status=$?
+  first=$(head -n 1 "$gt/err")
+  case "$status:$first" in
+    '1:langc: REFUSE_GOV: '*'add a constitution declaration') ;;
+    *) echo "FAIL nongov reader ($expr): got exit $status: $first"; fail=$((fail + 1)) ;;
+  esac
+done
+
+# S5 U4a (D8): dynamic govParam lowers cleanly to IR with empty stderr.
+cat test/gov/ok-genesis.lang >"$gt/lower.lang"
+printf '
+def dynParam : Nat -> U256 := fun i => govParam i
+' >>"$gt/lower.lang"
+status=0
+build/langc ir "$gt/lower.lang" 2>"$gt/err" >/dev/null || status=$?
+first=$(head -n 1 "$gt/err")
+if [ "$status" -ne 0 ] || [ -s "$gt/err" ]; then
+  echo "FAIL gov lower: got exit $status: $first"
+  fail=$((fail + 1))
+fi
+
+rm -rf "$gt"
+echo "governance: $gov_total chains checked, $gov_bad bad chains refused"
+
+# S5 U4a (D8): Wasm lowering of governance state and readers (plain + meter).
+gw=$(mktemp -d "${TMPDIR:-/tmp}/langc-govwasm.XXXXXX")
+cat test/gov/ok-chain.lang >"$gw/dyn.lang"
+printf '
+def dynParam : Nat -> U256 := fun i => govParam i
+' >>"$gw/dyn.lang"
+gw_mods=0
+gw_cases=0
+gw_bad=0
+gw_over=0
+for f in test/gov/ok-*.lang "$gw/dyn.lang"; do
+  p="$gw/$(basename "$f" .lang).wasm"
+  m="$gw/$(basename "$f" .lang)-meter.wasm"
+  gw_mods=$((gw_mods + 1))
+  if ! build/langc build "$f" -o "$p" 2>"$gw/w.err" || ! build/langc build "$f" -o "$m" --meter 2>>"$gw/w.err" ||
+    ! wasm-validate "$p" 2>>"$gw/w.err" || ! wasm-validate "$m" 2>>"$gw/w.err" ||
+    ! wasm-objdump -x "$p" >/dev/null 2>>"$gw/w.err"; then
+    echo "FAIL gov wasm $f: $(head -n 1 "$gw/w.err")"
+    fail=$((fail + 1))
+    continue
+  fi
+  mem=$(gate_mem_same "$p")
+  [ "$mem" = "same" ] || { echo "FAIL gov wasm $f: memory minimum and maximum: want the same, got $mem"; fail=$((fail + 1)); }
+  status=0
+  build/langc scan "$p" >"$gw/scan.out" 2>"$gw/w.err" || status=$?
+  [ "$status" -eq 0 ] || { echo "FAIL gov scan $f: exit $status: $(head -n 1 "$gw/w.err")$(head -n 1 "$gw/scan.out")"; fail=$((fail + 1)); }
+  status=0
+  build/langc scan "$m" >"$gw/scanm.out" 2>"$gw/w.err" || status=$?
+  [ "$status" -eq 0 ] || { echo "FAIL gov scan meter $f: exit $status: $(head -n 1 "$gw/w.err")$(head -n 1 "$gw/scanm.out")"; fail=$((fail + 1)); }
+  build/langc ir "$f" | awk -f test/grid.awk >"$gw/cases.txt"
+  : >"$gw/want.txt"
+  while read -r call; do
+    status=0
+    name=${call%% *}
+    want=$(build/langc eval "$f" ${name%@*} ${call#"$name"} 2>/dev/null) || status=$?
+    [ "$status" -eq 0 ] || want="eval-exit-$status"
+    echo "$want" >>"$gw/want.txt"
+  done <"$gw/cases.txt"
+  if ! node test/run-wasm.mjs "$p" - <"$gw/cases.txt" >"$gw/plain.txt" 2>"$gw/w.err"; then
+    echo "FAIL gov node $f: $(head -n 1 "$gw/w.err")"
+    fail=$((fail + 1))
+    continue
+  fi
+  gw_cases=$((gw_cases + $(rg -c '.' "$gw/cases.txt" || echo 0)))
+  paste -d '|' "$gw/cases.txt" "$gw/want.txt" "$gw/plain.txt" | awk -F '|' '$2 != $3' >"$gw/bad.txt"
+  bad=$(rg -c '.' "$gw/bad.txt" || echo 0)
+  gw_bad=$((gw_bad + bad))
+  [ "$bad" -eq 0 ] || { echo "FAIL gov differential $f: $bad mismatches, first $(head -n 1 "$gw/bad.txt")"; fail=$((fail + 1)); }
+  build/langc cost "$f" >"$gw/cost.txt"
+  awk '{ sub(/^steps=/, "", $2); print $1, $2 }' "$gw/cost.txt" >"$gw/cwant.txt"
+  if ! node test/run-wasm.mjs --costs "$p" >"$gw/cgot.txt" 2>"$gw/w.err"; then
+    echo "FAIL gov cost globals $f: $(head -n 1 "$gw/w.err")"
+    fail=$((fail + 1))
+  elif ! cmp -s "$gw/cwant.txt" "$gw/cgot.txt"; then
+    echo "FAIL gov cost globals $f: mismatch: $(diff "$gw/cwant.txt" "$gw/cgot.txt" | head -n 4 | tr '\n' ' ')"
+    fail=$((fail + 1))
+  fi
+  if ! node test/run-wasm.mjs --costs "$m" >"$gw/cmgot.txt" 2>"$gw/w.err"; then
+    echo "FAIL gov meter cost globals $f: $(head -n 1 "$gw/w.err")"
+    fail=$((fail + 1))
+  elif ! cmp -s "$gw/cwant.txt" "$gw/cmgot.txt"; then
+    echo "FAIL gov meter cost globals $f: mismatch: $(diff "$gw/cwant.txt" "$gw/cmgot.txt" | head -n 4 | tr '\n' ' ')"
+    fail=$((fail + 1))
+  fi
+  if ! node test/run-wasm.mjs "$m" - <"$gw/cases.txt" >"$gw/meter.txt" 2>"$gw/w.err"; then
+    echo "FAIL gov meter node $f: $(head -n 1 "$gw/w.err")"
+    fail=$((fail + 1))
+    continue
+  fi
+  paste -d '|' "$gw/cases.txt" "$gw/plain.txt" "$gw/meter.txt" | awk -F '|' -v cf="$gw/cost.txt" '
+    BEGIN { while ((getline line < cf) > 0) { split(line, a, " "); sub(/^steps=/, "", a[2]); bound[a[1]] = a[2] } }
+    { name = $1; sub(/ .*/, "", name); sub(/@.*/, "", name)
+      i = index($3, " steps=")
+      got = i > 0 ? substr($3, 1, i - 1) : $3
+      n = i > 0 ? substr($3, i + 7) : ""
+      if (got != $2) print "diff " $0
+      if (n == "" || !(name in bound) || n + 0 > bound[name] + 0) print "over " $0 }' >"$gw/mbad.txt"
+  diffs=$(rg -c '^diff ' "$gw/mbad.txt" || echo 0)
+  overs=$(rg -c '^over ' "$gw/mbad.txt" || echo 0)
+  gw_over=$((gw_over + overs))
+  [ "$diffs" -eq 0 ] || { echo "FAIL gov meter $f: $diffs results differ from the plain module, first $(rg -m 1 '^diff ' "$gw/mbad.txt")"; fail=$((fail + 1)); }
+  [ "$overs" -eq 0 ] || { echo "FAIL gov meter $f: $overs cases over the bound, first $(rg -m 1 '^over ' "$gw/mbad.txt")"; fail=$((fail + 1)); }
+done
+rm -rf "$gw"
+echo "gov wasm: $gw_mods modules, $gw_cases cases, $gw_bad mismatches, $gw_over over bound"
+
+# S5 U4b (D8): zero-trap Wasm MVP RFC 9591 FROST verifier core.
+fw=$(mktemp -d "${TMPDIR:-/tmp}/langc-frostwasm.XXXXXX")
+if ! build/fronttool --frost-wasm "$fw" 2>"$fw/err"; then
+  echo "FAIL frost wasm emit: $(head -n 1 "$fw/err")"
+  fail=$((fail + 1))
+elif ! wasm-validate "$fw/frost.wasm" 2>"$fw/err" || ! wasm-objdump -x "$fw/frost.wasm" >/dev/null 2>>"$fw/err"; then
+  echo "FAIL frost wasm validate: $(head -n 1 "$fw/err")"
+  fail=$((fail + 1))
+else
+  mem=$(gate_mem_same "$fw/frost.wasm")
+  [ "$mem" = "same" ] || { echo "FAIL frost wasm memory: want min == max, got $mem"; fail=$((fail + 1)); }
+  status=0
+  build/langc scan "$fw/frost.wasm" >"$fw/scan.out" 2>"$fw/err" || status=$?
+  [ "$status" -eq 0 ] || { echo "FAIL frost wasm scan: exit $status: $(head -n 1 "$fw/err")$(head -n 1 "$fw/scan.out")"; fail=$((fail + 1)); }
+  if ! node test/run-wasm.mjs --frost "$fw/frost.wasm" "$fw/frost-vectors.txt" >"$fw/out" 2>"$fw/err"; then
+    echo "FAIL frost wasm run: $(head -n 1 "$fw/err")$(head -n 1 "$fw/out")"
+    fail=$((fail + 1))
+  else
+    cat "$fw/out"
+  fi
+fi
+rm -rf "$fw"
+
+# S5 U4c (D12): Wasm amend export and live self-amendment (plain + meter).
+aw=$(mktemp -d "${TMPDIR:-/tmp}/langc-amend.XXXXXX")
+if ! build/langc build test/gov/ok-genesis.lang -o "$aw/plain.wasm" 2>"$aw/err" ||
+  ! build/langc build test/gov/ok-genesis.lang -o "$aw/meter.wasm" --meter 2>>"$aw/err" ||
+  ! wasm-validate "$aw/plain.wasm" 2>>"$aw/err" || ! wasm-validate "$aw/meter.wasm" 2>>"$aw/err" ||
+  ! wasm-objdump -x "$aw/plain.wasm" >/dev/null 2>>"$aw/err"; then
+  echo "FAIL amend build/validate: $(head -n 1 "$aw/err")"
+  fail=$((fail + 1))
+else
+  mem=$(gate_mem_same "$aw/plain.wasm")
+  [ "$mem" = "same" ] || { echo "FAIL amend memory: want min == max, got $mem"; fail=$((fail + 1)); }
+  status=0
+  build/langc scan "$aw/plain.wasm" >"$aw/scanp.out" 2>"$aw/err" || status=$?
+  [ "$status" -eq 0 ] || { echo "FAIL amend scan plain: exit $status: $(head -n 1 "$aw/err")$(head -n 1 "$aw/scanp.out")"; fail=$((fail + 1)); }
+  status=0
+  build/langc scan "$aw/meter.wasm" >"$aw/scanm.out" 2>"$aw/err" || status=$?
+  [ "$status" -eq 0 ] || { echo "FAIL amend scan meter: exit $status: $(head -n 1 "$aw/err")$(head -n 1 "$aw/scanm.out")"; fail=$((fail + 1)); }
+  if ! node test/run-wasm.mjs --amend "$aw/plain.wasm" test/gov/amend/amend-rows.txt >"$aw/plain.out" 2>"$aw/err"; then
+    echo "FAIL amend plain: $(head -n 1 "$aw/err")$(head -n 1 "$aw/plain.out")"
+    fail=$((fail + 1))
+  elif ! node test/run-wasm.mjs --amend "$aw/meter.wasm" test/gov/amend/amend-rows.txt --meter >"$aw/meter.out" 2>"$aw/err"; then
+    echo "FAIL amend meter: $(head -n 1 "$aw/err")$(head -n 1 "$aw/meter.out")"
+    fail=$((fail + 1))
+  elif ! cmp -s "$aw/plain.out" "$aw/meter.out"; then
+    echo "FAIL amend plain vs meter output mismatch"
+    fail=$((fail + 1))
+  else
+    cat "$aw/meter.out"
+  fi
+fi
+rm -rf "$aw"
 
 # design/DESIGN.md keeps the USER request byte-exact, so the scan skips it.
 if rg -n -g '!design/DESIGN.md' '\x{2013}|\x{2014}' . >/dev/null; then

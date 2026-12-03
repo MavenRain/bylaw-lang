@@ -148,6 +148,9 @@ static int starts_atom(TokKind kind) {
     case TOK_KW_STATE:
     case TOK_KW_EVENT:
     case TOK_KW_RULES:
+    case TOK_BYTES:
+    case TOK_KW_CONSTITUTION:
+    case TOK_KW_AMENDMENT:
       return 0;
   }
   return 0;
@@ -312,6 +315,9 @@ static const Term *parse_atom(Parser *p) {
     case TOK_KW_STATE:
     case TOK_KW_EVENT:
     case TOK_KW_RULES:
+    case TOK_BYTES:
+    case TOK_KW_CONSTITUTION:
+    case TOK_KW_AMENDMENT:
       break;
   }
   fail_at(p, tok, "a term");
@@ -492,6 +498,95 @@ static int parse_rules(Parser *p, Decl *d) {
   return 1;
 }
 
+static int gov_hex_val(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static int gov_decode_bytes(Parser *p, size_t want_len, unsigned char *out, const char *what) {
+  const Token *tok = cur(p);
+  if (tok->kind != TOK_BYTES || tok->nat != want_len) return fail_at(p, tok, what);
+  for (size_t i = 0; i < want_len; i++) {
+    int hi = gov_hex_val(tok->text[2u + 2u * i]);
+    int lo = gov_hex_val(tok->text[2u + 2u * i + 1u]);
+    if (hi < 0 || lo < 0) return fail_at(p, tok, what);
+    out[i] = (unsigned char)(hi * 16 + lo);
+  }
+  bump(p);
+  return 1;
+}
+
+static int gov_field(Parser *p, const char *name, const char *what) {
+  const Token *tok = cur(p);
+  size_t nlen = strlen(name);
+  if (tok->kind != TOK_IDENT || tok->len != nlen || memcmp(tok->text, name, nlen) != 0)
+    return fail_at(p, tok, what);
+  bump(p);
+  return 1;
+}
+
+static int gov_nat(Parser *p, uint64_t *out) {
+  const Token *tok = cur(p);
+  if (tok->kind != TOK_NAT) return fail_at(p, tok, "a Nat literal");
+  *out = tok->nat;
+  bump(p);
+  return 1;
+}
+
+static int parse_gov(Parser *p, GovLink *g, int genesis) {
+  const Token *tok = cur(p);
+  p->def = NULL;
+  memset(g, 0, sizeof *g);
+  g->is_genesis = genesis;
+  g->line = tok->line;
+  g->col = tok->col;
+  bump(p);
+  if (genesis) {
+    if (!gov_field(p, "rulesets", "'rulesets'") || !gov_nat(p, &g->rulesets)) return 0;
+  }
+  if (!gov_field(p, "epoch", "'epoch'") || !gov_nat(p, &g->epoch)) return 0;
+  if (!gov_field(p, "threshold", "'threshold'") || !gov_nat(p, &g->t)) return 0;
+  if (!gov_field(p, "ruleset", "'ruleset'") || !gov_nat(p, &g->ruleset)) return 0;
+  if (!gov_field(p, "params", "'params'")) return 0;
+  size_t pc = 0;
+  while (peek_at(p, pc)->kind == TOK_WORD) pc++;
+  if (pc > 0u) {
+    U256 *ps = arena_alloc(p->arena, pc * sizeof *ps);
+    uint64_t *ss = arena_alloc(p->arena, pc * sizeof *ss);
+    if (ps == NULL || ss == NULL) return oom(p);
+    for (size_t i = 0; i < pc; i++) {
+      ps[i] = cur(p)->word;
+      ss[i] = cur(p)->nat;
+      bump(p);
+    }
+    g->params = ps;
+    g->param_sorts = ss;
+    g->param_count = pc;
+  }
+  if (!gov_field(p, "group", "'group'") ||
+      !gov_decode_bytes(p, 33u, g->group, "a 33-byte compressed public key"))
+    return 0;
+  if (!gov_field(p, "members", "'members'")) return 0;
+  size_t mc = 0;
+  while (peek_at(p, mc)->kind == TOK_BYTES && peek_at(p, mc)->nat == 33u) mc++;
+  if (mc == 0u) return fail_at(p, cur(p), "a 33-byte compressed public key");
+  unsigned char *mems = arena_alloc(p->arena, mc * 33u);
+  if (mems == NULL) return oom(p);
+  for (size_t i = 0; i < mc; i++) {
+    if (!gov_decode_bytes(p, 33u, mems + i * 33u, "a 33-byte compressed public key")) return 0;
+  }
+  g->members = mems;
+  g->n = mc;
+  if (!genesis) {
+    if (!gov_field(p, "signature", "'signature'") ||
+        !gov_decode_bytes(p, 65u, g->sig, "a 65-byte FROST signature"))
+      return 0;
+  }
+  return 1;
+}
+
 static int parse_decl(Parser *p, Decl *d) {
   const Token *tok = cur(p);
   p->def = NULL;
@@ -524,9 +619,12 @@ static int parse_decl(Parser *p, Decl *d) {
     case TOK_KW_FUN:
     case TOK_KW_TYPE:
     case TOK_KW_SIGMA:
+    case TOK_BYTES:
+    case TOK_KW_CONSTITUTION:
+    case TOK_KW_AMENDMENT:
       break;
   }
-  return fail_at(p, tok, "'def', 'axiom', 'family', 'state', 'event' or 'rules'");
+  return fail_at(p, tok, "'def', 'axiom', 'family', 'state', 'event', 'rules', 'constitution' or 'amendment'");
 }
 
 int parse_source(Arena *arena, const char *source, Origin origin, const TokenList *toks, DeclList *list, Diag *diag) {
@@ -537,7 +635,17 @@ int parse_source(Arena *arena, const char *source, Origin origin, const TokenLis
   Decl *items = list->items;
   size_t count = list->count;
   size_t cap = list->cap;
+  GovLink *gov = list->gov;
+  size_t gov_count = list->gov_count;
+  size_t gov_cap = list->gov_cap;
   while (!at(&p, TOK_EOF)) {
+    if (at(&p, TOK_KW_CONSTITUTION) || at(&p, TOK_KW_AMENDMENT)) {
+      int genesis = at(&p, TOK_KW_CONSTITUTION);
+      gov = grow(&p, gov, gov_count, &gov_cap, sizeof *gov);
+      if (gov == NULL || !parse_gov(&p, &gov[gov_count], genesis)) return 0;
+      gov_count++;
+      continue;
+    }
     items = grow(&p, items, count, &cap, sizeof *items);
     if (items == NULL || !parse_decl(&p, &items[count])) return 0;
     count++;
@@ -545,5 +653,8 @@ int parse_source(Arena *arena, const char *source, Origin origin, const TokenLis
   list->items = items;
   list->count = count;
   list->cap = cap;
+  list->gov = gov;
+  list->gov_count = gov_count;
+  list->gov_cap = gov_cap;
   return 1;
 }

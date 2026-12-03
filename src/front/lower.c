@@ -614,6 +614,38 @@ static int entry_refused(Low *l) {
   return diag_fail(l->m->diag, "REFUSE_ENTRY", l->m->def, "an entry on an Entry value at run time has no Wasm lowering; only the result of an entry can be an Entry value (HOST-LIMIT)");
 }
 
+/* bylaw-lang S5 U4a (D7): an unapplied govParam has no Wasm lowering. */
+static int gov_refused(Low *l) {
+  return diag_fail(l->m->diag, "REFUSE_LOWER", l->m->def,
+                   "an unapplied govParam has no Wasm lowering; apply it to an index (fun i => govParam i)");
+}
+
+/* S5 U4a (D7): read word W of the persistent governance slot at address 0. */
+static int gov_word(Low *l, uint32_t w, Operand *out) {
+  *out = operand(ex_load(l, ex_const(l, 0), w));
+  return out->w != NULL;
+}
+
+/* S5 U4a (D7): branch-free, overflow-safe address of govParam(x) in the slot,
+   falling back to the 4-limb zero block at GOV_AT_ZERO when x >= param_count. */
+static int gov_param(Low *l, Buf *b, const Value *v, Operand *out) {
+  Operand x;
+  const IrExpr *cnt;
+  const IrExpr *inr;
+  const IrExpr *off;
+  const IrExpr *addr;
+  if (!lower(l, b, v->args[0], &x))
+    return 0;
+  cnt = ex_load(l, ex_const(l, 0), GOV_W_PARAM_COUNT);
+  inr = ex_bin(l, IR_OP_SUB, ex_const(l, 1), ex_bin(l, IR_OP_LE, cnt, x.w));
+  off = ex_bin(l, IR_OP_SUB,
+               ex_bin(l, IR_OP_ADD, ex_const(l, GOV_AT_PARAMS), ex_bin(l, IR_OP_MUL, x.w, ex_const(l, 32))),
+               ex_const(l, GOV_AT_ZERO));
+  addr = ex_bin(l, IR_OP_ADD, ex_const(l, GOV_AT_ZERO), ex_bin(l, IR_OP_MUL, inr, off));
+  *out = operand(addr);
+  return out->w != NULL;
+}
+
 /* 1 when the evaluator gave a value, else 0 after a diagnostic. */
 static int got(Low *l, const Value *v) {
   return v != NULL ? 1 : (l->m->diag->set ? 0 : internal(l, "a missing value"));
@@ -762,6 +794,10 @@ static int lower_canon(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_KMAP_GET:
   case OP_KMAP_SET:
     return map_refused(l);
+  case OP_GOV_EPOCH:
+  case OP_GOV_RULESET:
+  case OP_GOV_PARAM:
+    return gov_refused(l);
   }
   return internal(l, "an unknown operation");
 }
@@ -1545,6 +1581,12 @@ static int lower_stuck(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_KMAP_GET:
   case OP_KMAP_SET:
     return map_refused(l);
+  case OP_GOV_EPOCH:
+    return gov_word(l, GOV_W_EPOCH, out);
+  case OP_GOV_RULESET:
+    return gov_word(l, GOV_W_RULESET, out);
+  case OP_GOV_PARAM:
+    return gov_param(l, b, v, out);
   }
   return internal(l, "an unknown operation");
 }
@@ -1678,6 +1720,38 @@ static int lower_entry(Machine *m, uint32_t index, const Entry *e, IrFunc *fn) {
   return heap_bound(&l, fn) && cost_bound(&l, fn);
 }
 
+static void put_le64(unsigned char *dst, uint64_t v) {
+  unsigned k;
+  for (k = 0; k < 8u; k++)
+    dst[k] = (unsigned char)((v >> (8u * k)) & 0xFFu);
+}
+
+/* S5 U4a (D2, D3, D7): build the Section 11 persistent governance slot. */
+static int gov_slot(Machine *m, IrProgram *prog) {
+  unsigned char *slot = arena_alloc(m->arena, GOV_SLOT_BYTES);
+  size_t i;
+  unsigned k;
+  if (slot == NULL)
+    return diag_fail(m->diag, "OOM", m->def, "out of memory");
+  memset(slot, 0, GOV_SLOT_BYTES);
+  put_le64(slot + 8u * (size_t)GOV_W_EPOCH, m->gov.epoch);
+  put_le64(slot + 8u * (size_t)GOV_W_RULESET, m->gov.ruleset);
+  put_le64(slot + 8u * (size_t)GOV_W_RULESETS, m->gov.rulesets);
+  put_le64(slot + 8u * (size_t)GOV_W_PARAM_COUNT, (uint64_t)m->gov.param_count);
+  put_le64(slot + 8u * (size_t)GOV_W_T, m->gov.t);
+  put_le64(slot + 8u * (size_t)GOV_W_N, m->gov.n);
+  for (i = 0; i < m->gov.param_count && i < GOV_MAX_PARAMS; i++) {
+    for (k = 0; k < 4u; k++)
+      put_le64(slot + GOV_AT_PARAMS + i * 32u + (size_t)k * 8u, m->gov.params[i].limb[k]);
+  }
+  memcpy(slot + GOV_AT_HASH, m->gov.hash, 32u);
+  memcpy(slot + GOV_AT_GROUP, m->gov.group, 33u);
+  memcpy(slot + GOV_AT_MEMBERS_HASH, m->gov.members_hash, 32u);
+  prog->data = slot;
+  prog->heap_base = GOV_SLOT_BYTES;
+  return 1;
+}
+
 int lower_program(Machine *m, IrProgram *prog) {
   IrFunc *funcs = arena_alloc(m->arena, ((size_t)m->def_count + 1u) * sizeof *funcs);
   Entry e;
@@ -1686,8 +1760,12 @@ int lower_program(Machine *m, IrProgram *prog) {
   int entry;
   prog->funcs = funcs;
   prog->func_count = 0;
+  prog->data = NULL;
+  prog->heap_base = 0;
   if (funcs == NULL)
     return diag_fail(m->diag, "OOM", m->def, "out of memory");
+  if (m->gov.governed && !gov_slot(m, prog))
+    return 0;
   for (i = 0; i < m->def_count; i++) {
     m->fuel = EVAL_FUEL_STEPS;
     entry = m->defs[i].origin == ORIGIN_PROGRAM && entry_of(m, m->defs[i].type, &e);

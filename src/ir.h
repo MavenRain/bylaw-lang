@@ -111,6 +111,8 @@ typedef struct {
 typedef struct {
   const IrFunc *funcs;
   size_t func_count;
+  const unsigned char *data; /* S5 U4a: Section 11 persistent governance slot, or NULL */
+  uint64_t heap_base;        /* S5 U4a: slot byte length (multiple of 8), 0 without governance */
 } IrProgram;
 
 #endif

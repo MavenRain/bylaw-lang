@@ -77,11 +77,32 @@ typedef struct {
   size_t ctor_count;
 } Decl;
 
+/* A top-level constitution or amendment declaration (S5 U3). */
+typedef struct {
+  int is_genesis;
+  int line;
+  int col;
+  uint64_t rulesets;
+  uint64_t epoch;
+  uint64_t ruleset;
+  uint64_t t;
+  size_t n;
+  const unsigned char *members; /* n * 33 */
+  unsigned char group[33];
+  const U256 *params;
+  const uint64_t *param_sorts;
+  size_t param_count;
+  unsigned char sig[65];
+} GovLink;
+
 /* Domain declarations come first, then the program. */
 typedef struct {
   Decl *items;
   size_t count;
   size_t cap;
+  GovLink *gov;
+  size_t gov_count;
+  size_t gov_cap;
 } DeclList;
 
 #endif

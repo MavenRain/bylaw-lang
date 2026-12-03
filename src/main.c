@@ -5,8 +5,10 @@
 
 #include "front/check.h"
 #include "front/front.h"
+#include "front/frost.h"
 #include "front/lower.h"
 #include "target.h"
+#include "wasm_frost.h"
 
 #define ARENA_LIMIT_BYTES ((size_t)1 << 30)
 
@@ -18,7 +20,8 @@ typedef enum {
   CMD_BUILD,
   CMD_OBLIGATIONS,
   CMD_SCAN,
-  CMD_COST
+  CMD_COST,
+  CMD_FROST
 } Command;
 
 typedef struct {
@@ -51,6 +54,7 @@ static const struct {
   {"obligations", CMD_OBLIGATIONS},
   {"scan", CMD_SCAN},
   {"cost", CMD_COST},
+  {"frost", CMD_FROST},
 };
 
 /* S4 U1 (Q-S4-2 (a)): `NAME steps=S heap=H depth=D`. The IR has no call
@@ -68,7 +72,8 @@ static int usage(FILE *err) {
         "       langc abi PROG\n"
         "       langc build PROG -o OUT [--runtime] [--meter]\n"
         "       langc obligations PROG\n"
-        "       langc scan MODULE.wasm\n", err);
+        "       langc scan MODULE.wasm\n"
+        "       langc frost <keygen|commit|sign|aggregate|verify|amend-msg> [ARGS...]\n", err);
   return 2;
 }
 
@@ -119,6 +124,10 @@ static int parse_options(int argc, char **argv, Options *opt, Diag *diag) {
       return 1;
     case CMD_BUILD:
       return parse_build_options(argc, argv, opt, diag);
+    case CMD_FROST:
+      opt->args = argv + 2;
+      opt->arg_count = argc - 2;
+      return 1;
   }
   return 0;
 }
@@ -151,6 +160,16 @@ static int run_target(const Options *opt, Machine *machine, Diag *diag) {
       return 0;
     case CMD_COST:
       for (i = 0; i < prog.func_count; i++) cost_line(&prog.funcs[i], stdout);
+      if (prog.heap_base != 0u) {
+        const char *aname = "amend";
+        for (i = 0; i < prog.func_count; i++) {
+          if (strcmp(prog.funcs[i].name, "amend") == 0 ||
+              strcmp(prog.funcs[i].name, "amend_buf") == 0)
+            aname = "$amend";
+        }
+        fprintf(stdout, "%s steps=%u heap=0 depth=%u\n", aname,
+                (unsigned)WF_AMEND_COST, (unsigned)WF_AMEND_DEPTH);
+      }
       return 0;
     case CMD_ABI:
       for (i = 0; i < prog.func_count && ok; i++) ok = target_abi_line(&prog.funcs[i], stdout, stderr);
@@ -160,6 +179,7 @@ static int run_target(const Options *opt, Machine *machine, Diag *diag) {
     case CMD_BUILD:
     case CMD_OBLIGATIONS:
     case CMD_SCAN:
+    case CMD_FROST:
       break;
   }
   out = fopen(opt->out_path, "wb");
@@ -173,6 +193,7 @@ static int run(const Options *opt, Arena *arena, Diag *diag) {
   size_t len = 0;
   /* S3 U1: the scan reads a built module, not a program. */
   if (opt->command == CMD_SCAN) return target_scan(opt->prog_path, stdout, stderr);
+  if (opt->command == CMD_FROST) return frost_cli(opt->arg_count, opt->args, stdout, stderr);
   if (!read_source(arena, opt->prog_path, &text, &len, diag)) return 2;
   DeclList decls;
   if (!front_load(arena, opt->prog_path, text, len, &decls, diag)) return 1;
@@ -193,6 +214,7 @@ static int run(const Options *opt, Arena *arena, Diag *diag) {
     case CMD_ABI:
     case CMD_BUILD:
     case CMD_SCAN:
+    case CMD_FROST:
       break;
   }
   return run_target(opt, &machine, diag);

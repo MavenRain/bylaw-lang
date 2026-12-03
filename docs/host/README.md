@@ -60,7 +60,10 @@ Core names: types `Nat Flag Prod Sum Option List Eq`, values
 pure map bind fold unfold filter pack witness payload refl symm trans
 transport cong`, Nat operations `natAdd natSub natMul natEq natLe`, and the
 Flag eliminator `flagIf b yes no`. `Type 0 : Type 1` is the universe
-chain. `Sigma (x : A) B` and `(x : A) * B` are dependent pairs.
+chain. `Sigma (x : A) B` and `(x : A) * B` are dependent pairs. The
+governance readers are `govEpoch`, `govRuleset` and `govParam`, and
+the governance keywords are `constitution` and `amendment` (S5, see
+Governance).
 `FORMERS.md` gives the status of each former.
 
 The compiler enforces these rules:
@@ -71,6 +74,7 @@ The compiler enforces these rules:
 | R2 | `REFUSE_AXIOM` | an `axiom` declaration |
 | R3 | `REFUSE_REC` | `def rec`, or a definition that refers to itself or to a later definition |
 | R4 | `REFUSE_NAME` | a core name, a domain name, a reserved name or a repeated name as a new definition |
+| G1 to G12 | `REFUSE_GOV` | a bad `constitution` or `amendment` chain (see Governance) |
 
 ## CLI
 
@@ -83,6 +87,7 @@ build/langc abi PROG
 build/langc build PROG -o OUT [--runtime] [--meter]
 build/langc obligations PROG
 build/langc scan MODULE.wasm
+build/langc frost SUBCMD [ARGS...]
 ```
 
 - `check` prints `ok`, or refuses the program.
@@ -96,7 +101,9 @@ build/langc scan MODULE.wasm
   most `IR_COST_LIMIT` = 2^32 IR steps, `H` at most `IR_HEAP_LIMIT` =
   2^30 bytes, call depth `D = 1`; Q-S4-1 (a), Q-S4-2 (a)). An entry
   with no constant heap or steps bound, or above a limit, refuses with
-  `REFUSE_LOWER`.
+  `REFUSE_LOWER`. For a governed program, `cost` also prints `amend
+  steps=13406 heap=0 depth=6` (`$amend` when an entry has the name
+  `amend` or `amend_buf`).
 - `abi` prints the name of each entry, one for each line.
 - `build` writes the Wasm module to `OUT`. On this target, `--runtime`
   gives the same bytes. `--meter` adds the exported mutable `i64`
@@ -105,6 +112,15 @@ build/langc scan MODULE.wasm
 - `obligations` prints each open trap obligation with its fix hint.
 - `scan` checks the code section of `MODULE.wasm` for trap opcodes
   (exit 1 on any trap opcode).
+- `frost` runs RFC 9591 `FROST(secp256k1, SHA-256)` offline (Q-S5-4
+  (a)): `keygen` (Appendix C.1 trusted dealer), `commit`, `sign`,
+  `aggregate`, `verify` and `amend-msg`. Input and output are hex
+  lines. Keys and nonces come from OS entropy. Reserve `--seed HEX`
+  for deterministic test fixtures. Send only the `commit` line to the
+  coordinator. Keep the `hiding_nonce` and `binding_nonce` lines
+  private, use each pair in at most one `sign` invocation, and generate
+  a fresh pair for every retry. Exit 0 is ok, 1 is a refusal and 2 is a
+  usage or IO error.
 
 The exit status is 0 for success, 1 for a refused program and 2 for a
 usage or IO error. A diagnostic on stderr has the form
@@ -141,6 +157,73 @@ status 2; `test/run-wasm.mjs --costs FILE` verifies and prints each
 no-overflow obligation (2^64 - 1): the checker discharges it or refuses
 the program with `REFUSE_TRAP` (rule R1). `natSub` stops at 0. `Flag` is
 0 or 1.
+
+## Governance
+
+Governance is opt-in for each program (S5, Q-S5-1 (a)). A governed
+program has one top-level `constitution` declaration and can add
+`amendment` declarations. A program with neither declaration is not
+governed, and its module is byte-identical to its S4 module.
+
+The `constitution` declaration gives `rulesets R`, `epoch 0`,
+`threshold T`, `ruleset K`, `params` (a list of `U256` words), `group`
+(the 33-byte compressed secp256k1 group key) and `members` (the
+compressed member keys); `test/gov/ok-genesis.lang` is an example. Each
+`amendment` gives the next constitution and an RFC 9591
+`FROST(secp256k1, SHA-256)` signature over `amend_msg` under the group
+key of the previous link.
+
+The checker checks the chain (G1 to G12) and refuses a bad chain with
+`REFUSE_GOV` and a fix hint: `2 <= t <= n`, `2 * t > n`, `n <= 64`, at
+most 256 links, valid distinct compressed keys, a declared rule set,
+`U256` parameters, each epoch the previous epoch plus 1, and a valid
+signature under the previous group key (Q-S1-3 (a), Q-S5-5 (a)).
+`members_hash`, `constitution_hash` and `amend_msg` are canonical
+SHA-256 hashes. `test/gov/` holds 5 good chains and 11 bad chains.
+
+A program reads the active constitution with `govEpoch : Nat`,
+`govRuleset : Nat` and `govParam : Nat -> U256` (Q-S5-3 (a)). `langc
+eval` reads the last verified link of the chain. On Wasm the readers
+read the governance slot (see Wasm layout). Type checking treats these
+reads as symbolic because an amendment can change their values.
+
+A governed module also has these exports (Q-S5-2 (a)):
+
+- `amend : () -> (i64, i64)` applies one amendment packet.
+- `amend_buf` is an immutable `i32` global: the address 9272 of the
+  2224-byte packet in `memory`.
+- `amend$cost` is an immutable `i64` global: the IR-step bound 13406.
+
+When an entry has the name `amend` or `amend_buf`, these exports get a
+`$` prefix (for example `$amend`).
+
+The packet fields (byte offsets) are: epoch (`i64`, 0), rule set
+(`i64`, 8), t (`i32`, 16), n (`i32`, 20), parameter count (24),
+compressed group key (33 bytes, 32), `members_hash` (32 bytes, 72),
+signature (104) and at most 64 big-endian `U256` parameters (32 bytes
+each, 176). `amend` sets `$steps` with `--meter` and calls
+`env.budget_left`; when the result is less than 13406, it returns
+`(2, 13406)`. Then it checks the packet and returns `(1, c)` for the
+first check c that fails:
+
+| c | The check that fails |
+|---|---|
+| 1 | the epoch is the slot epoch plus 1 |
+| 2 | `t >= 2` |
+| 3 | `n <= 64` and `t <= n` |
+| 4 | `2 * t > n` |
+| 5 | the rule set is less than the declared rule set count |
+| 6 | the parameter count is at most 64 |
+| 7 | the group key is a valid compressed secp256k1 point |
+| 8 | the signature over `amend_msg` verifies under the current group key |
+
+When all checks pass, `amend` writes the new constitution into the slot
+in one step (each parameter after the count becomes 0) and returns
+`(0, E)`, where E is the new epoch. The verifier is zero-trap Wasm MVP
+code (`src/wasm_frost.c`). `test/run-wasm.mjs --amend MODULE ROWS
+[--meter]` runs amendment rows. `test/run-wasm.mjs --frost` runs the
+verifier vectors on the standalone verifier module that `build/fronttool
+--frost-wasm DIR` writes.
 
 ## Compilation
 
@@ -211,6 +294,15 @@ Decision record: the repository owner ruled rule R1 and the S3 lowering
 - A tag switch is nested blocks and `br_table`. The default label is the
   last arm, so no tag value traps. Each function body ends with `return`,
   with no filler.
+- A governed module (S5) puts Section 11 active data segment 0 (3096
+  bytes) at address 0. Bytes 0 to 2231 are the governance slot: the
+  active epoch, rule set, threshold, group key and parameters. Bytes
+  2232 to 9271 hold the verifier constants (the first 864 bytes, from
+  the data segment) and the verifier scratch. Bytes 9272 to 11495 are
+  the `amend` packet (`amend_buf`), and bytes 11496 to 13991 are the
+  `amend` hash buffers. The heap of each call starts at 13992, so the
+  slot stays between calls. After the entry functions come the 21
+  verifier functions and `amend`. Only `amend` writes the slot.
 
 ## Domain slot
 
@@ -242,6 +334,11 @@ how to replace the sample domain.
 | `cost globals: 15 modules, 68 entries checked` | `test/run-wasm.mjs --costs` checks each exported immutable `NAME$cost` global against `langc cost` (Q-S4-2 (a)) |
 | `cost: 8 rows checked` | `langc cost` reports one bound line per entry and matches hand-counted pins (S4 U1) |
 | `metered: 1679 cases, 0 over bound` | `langc build --meter` runs each grid case, matches the plain result, passes `langc scan` and stays at most the `langc cost` steps bound (Q-S4-1 (a)) |
+| `frost cli: 9 rows checked` | `langc frost` runs `keygen`, `commit`, `sign`, `aggregate`, `verify` and `amend-msg` end to end with `--seed` (Q-S5-4 (a)) |
+| `governance: 16 chains checked, 11 bad chains refused` | `langc check` and `langc eval` accept the 5 good chains of `test/gov/`; the 11 bad chains refuse with `REFUSE_GOV` (Q-S5-1 (a), Q-S5-5 (a)) |
+| `gov wasm: 6 modules, 34 cases, 0 mismatches, 0 over bound` | node runs the governance readers of 6 governed modules, plain and `--meter`, against `langc eval`, and checks `amend$cost` (Q-S5-3 (a)) |
+| `frost wasm: 26 vectors checked, 11 refusals, 0 mismatches` | `test/run-wasm.mjs --frost` runs the RFC 9591 vectors and the tamper rows on the standalone zero-trap Wasm verifier; each result matches the expected result |
+| `amend: 15 rows checked, 11 refusals, 0 mismatches, 0 over bound` | `test/run-wasm.mjs --amend` runs each row of `test/gov/amend/amend-rows.txt` on the module of `test/gov/ok-genesis.lang`, plain and `--meter`, and checks the status and the step bound 13406 (Q-S5-2 (a)) |
 | `gate: 0 failures` | the sum of all failures |
 
 The gate also checks the usage and IO exit codes, five `eval` refusals,

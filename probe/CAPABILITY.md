@@ -161,3 +161,7 @@ No command lists the axioms. A program cannot declare one:
    O8).
 5. `Env`, `Out`, `Empty` and the trimmed `Charter` go in the domain file,
    which takes families with parameters (section 7).
+6. The constitution chain is not a family. S5 adds the top-level
+   `constitution` and `amendment` declarations, `REFUSE_GOV`, the C
+   FROST verifier and the zero-trap Wasm verifier with the `amend`
+   export (`docs/host/README.md`, section Governance).

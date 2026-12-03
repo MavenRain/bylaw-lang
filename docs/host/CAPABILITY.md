@@ -78,6 +78,16 @@ on 2026-10-08 on AArch64 Darwin.
   `src/bound.c:31`); an open count or count above `IR_UNROLL_CAP` refuses
   with `REFUSE_LOWER` (`test/ir/bind-walk.lang`).
 - Source files are at most 1 MiB (`src/front/front.h:7`).
+- A governed program (S5) has at most 64 members, at most 64
+  parameters and at most 256 chain links (`src/front/gov.h`). Its
+  module puts the governance slot (2232 bytes) and the verifier
+  constants in Section 11 data segment 0 (3096 bytes at address 0) and
+  starts the per-call heap at 13992 (`src/wasm_frost.h`).
+- The governed `amend` export and the FROST verifier are not IR:
+  `src/wasm.c` and `src/wasm_frost.c` write them as zero-trap Wasm MVP
+  code with internal calls to a fixed depth of 6 (`amend ->
+  frost_verify -> secp_mul -> secp_add -> secp_double -> fe_mul`) and
+  an exact bound of 13406 IR steps (`amend$cost`).
 
 ## Measured numbers
 
@@ -88,6 +98,12 @@ on 2026-10-08 on AArch64 Darwin.
 - `langc build examples/entries.lang -o OUT` writes a plain module of
   2530 bytes for 14 entries (`--meter` adds `$steps` and step-counter
   code).
+- The S5 rows check 6 governed modules (34 reader cases), 26 Wasm
+  verifier vectors (11 refusals) and 15 `amend` rows (11 refusals),
+  with 0 mismatches, 0 over bound and 0 trap sites. `build/fronttool
+  --frost-wasm DIR` writes the standalone verifier module `frost.wasm`
+  (5783 bytes). `build/fronttool` checks 38 SHA-256 vectors, 60
+  secp256k1 checks and 73 FROST vectors.
 
 ## HOST-LIMIT reasons
 

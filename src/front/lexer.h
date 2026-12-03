@@ -27,7 +27,10 @@ typedef enum {
   TOK_KW_SIGMA,
   TOK_KW_STATE,
   TOK_KW_EVENT,
-  TOK_KW_RULES   /* the rules form (restrict-lang S4): a kit form */
+  TOK_KW_RULES,  /* the rules form (restrict-lang S4): a kit form */
+  TOK_BYTES,     /* 0x and 66 or 130 hex digits (S5 U3) */
+  TOK_KW_CONSTITUTION,
+  TOK_KW_AMENDMENT
 } TokKind;
 
 typedef struct {

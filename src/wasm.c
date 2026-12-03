@@ -33,9 +33,12 @@
    first pass counts the bytes, the second pass writes them after the size.
    So the back end needs no buffer. */
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
+#include "front/gov.h"
 #include "target.h"
+#include "wasm_frost.h"
 
 #define WASM_DEPTH_MAX 2000u
 
@@ -56,16 +59,31 @@ enum {
   OP_LOCAL_TEE = 0x22,
   OP_GLOBAL_GET = 0x23,
   OP_GLOBAL_SET = 0x24,
+  OP_I32_LOAD = 0x28,
   OP_I64_LOAD = 0x29,
+  OP_I32_LOAD8_U = 0x2D,
+  OP_I64_LOAD32_U = 0x35,
+  OP_I32_STORE = 0x36,
   OP_I64_STORE = 0x37,
+  OP_I32_STORE8 = 0x3A,
+  OP_I64_STORE8 = 0x3C,
   OP_I32_CONST = 0x41,
   OP_I64_CONST = 0x42,
+  OP_I32_EQZ = 0x45,
+  OP_I32_LT_U = 0x49,
+  OP_I32_GE_U = 0x4F,
   OP_I64_EQZ = 0x50,
   OP_I64_EQ = 0x51,
+  OP_I64_NE = 0x52,
   OP_I64_LT_U = 0x54,
   OP_I64_GT_U = 0x56,
   OP_I64_LE_U = 0x58,
   OP_I64_GE_U = 0x5A,
+  OP_I32_ADD = 0x6A,
+  OP_I32_SUB = 0x6B,
+  OP_I32_OR = 0x72,
+  OP_I32_SHL = 0x74,
+  OP_I32_SHR_U = 0x76,
   OP_I64_ADD = 0x7C,
   OP_I64_SUB = 0x7D,
   OP_I64_MUL = 0x7E,
@@ -87,7 +105,8 @@ enum {
   SECTION_MEMORY = 5,
   SECTION_GLOBAL = 6,
   SECTION_EXPORT = 7,
-  SECTION_CODE = 10
+  SECTION_CODE = 10,
+  SECTION_DATA = 11
 };
 
 /* S4 U3a: the function indices (the import first). */
@@ -100,6 +119,7 @@ typedef struct {
   FILE *err;
   uint32_t base; /* S3 U6a part c (D6): the Wasm local of IR local 0 */
   uint32_t meter; /* S4 U2 (D2): 1 for the part TARGET_PART_METER, else 0 */
+  uint64_t heap_base; /* S5 U4a (D6): per-call heap start from heap_start(): WF_AM_HEAP when governed, else 0 */
 } Sink;
 
 typedef int (*Part)(Sink *s, const void *arg);
@@ -156,7 +176,7 @@ static int put_cost_name(Sink *s, const char *name) {
 static int sized(Sink *s, Part part, const void *arg) {
   /* S4 U2 (D2): the counting sink copies the meter flag, so the size pass and
      the write pass give the same bytes. */
-  Sink count = {NULL, 0, s->err, 0, s->meter};
+  Sink count = {NULL, 0, s->err, 0, s->meter, s->heap_base};
   return part(&count, arg) && put_uleb(s, count.count) && part(s, arg);
 }
 
@@ -272,7 +292,9 @@ static int emit_expr(Sink *s, const IrExpr *e, uint32_t t, unsigned depth) {
     case IR_EXPR_LOAD:
       return emit_expr(s, e->left, t, depth + 1u) && put_byte(s, OP_I32_WRAP_I64) && memarg(s, OP_I64_LOAD, e->field);
     case IR_EXPR_CELLS: /* bytes >> 3 = words; words * 2863311531 >> 33 = words / 3 (words < 2^32) */
-      return op2(s, OP_GLOBAL_GET, 0) && i64_const(s, 3) && put_byte(s, OP_I64_SHR_U) && i64_const(s, 2863311531u) &&
+      return op2(s, OP_GLOBAL_GET, 0) &&
+             (s->heap_base == 0u || (i64_const(s, s->heap_base) && put_byte(s, OP_I64_SUB))) &&
+             i64_const(s, 3) && put_byte(s, OP_I64_SHR_U) && i64_const(s, 2863311531u) &&
              put_byte(s, OP_I64_MUL) && i64_const(s, 33) && put_byte(s, OP_I64_SHR_U);
   }
   return 0;
@@ -456,7 +478,7 @@ static int part_entry(Sink *s, const void *arg) {
      the budget test, before the heap reset. */
   ok = put_uleb(s, 1) && put_uleb(s, locals) && put_byte(s, TYPE_I64) &&
        (s->meter == 0u || (i64_const(s, 1u + (uint64_t)fn->param_count) && op2(s, OP_GLOBAL_SET, 1))) &&
-       budget_test(s, fn->steps) && i64_const(s, 0) && op2(s, OP_GLOBAL_SET, 0);
+       budget_test(s, fn->steps) && i64_const(s, s->heap_base) && op2(s, OP_GLOBAL_SET, 0);
   for (k = 0; k < fn->param_count && ok; k++) {
     ok = param_guard(s, fn->params[k], w, k);
     w += scalar_width(fn->params[k]);
@@ -473,18 +495,373 @@ static int part_entry(Sink *s, const void *arg) {
   return ok;
 }
 
+/* S5 U4c (D3): per-call heap starts at WF_AM_HEAP (13992) when governed, else 0. */
+static uint64_t heap_start(const IrProgram *prog) {
+  return prog->heap_base == 0u ? 0u : (uint64_t)WF_AM_HEAP;
+}
+
+static int amend_clashes(const IrProgram *prog) {
+  size_t i;
+  for (i = 0; i < prog->func_count; i++) {
+    if (strcmp(prog->funcs[i].name, "amend") == 0 ||
+        strcmp(prog->funcs[i].name, "amend_buf") == 0)
+      return 1;
+  }
+  return 0;
+}
+
+static int put_bytes_raw(Sink *s, const unsigned char *buf, size_t n) {
+  size_t i;
+  int ok = 1;
+  for (i = 0; i < n && ok; i++) ok = put_byte(s, buf[i]);
+  return ok;
+}
+
+static int mem_op(Sink *s, unsigned op, unsigned align, uint32_t off) {
+  return put_byte(s, op) && put_uleb(s, align) && put_uleb(s, off);
+}
+
+/* S5 U4c (D7): if top-of-stack i32 is non-zero, return (WASM_REFUSED, code). */
+static int am_refuse_if(Sink *s, uint64_t code) {
+  return put_byte(s, OP_IF) && put_byte(s, TYPE_EMPTY) && i64_const(s, WASM_REFUSED) &&
+         i64_const(s, code) && put_byte(s, OP_RETURN) && put_byte(s, OP_END);
+}
+
+/* Zero NBYTES (positive multiple of 8) at constant ADDR using i32 local LOC_I. */
+static int am_zero_u64(Sink *s, uint32_t addr, uint32_t nbytes, uint32_t loc_i) {
+  return i32_const(s, 0) && op2(s, OP_LOCAL_SET, loc_i) &&
+         put_byte(s, OP_LOOP) && put_byte(s, TYPE_EMPTY) &&
+         i32_const(s, addr) && op2(s, OP_LOCAL_GET, loc_i) && put_byte(s, OP_I32_ADD) &&
+         i64_const(s, 0) && mem_op(s, OP_I64_STORE, ALIGN_WORD, 0) &&
+         op2(s, OP_LOCAL_GET, loc_i) && i32_const(s, 8) && put_byte(s, OP_I32_ADD) &&
+         op2(s, OP_LOCAL_TEE, loc_i) && i32_const(s, nbytes) && put_byte(s, OP_I32_LT_U) &&
+         op2(s, OP_BR_IF, 0) && put_byte(s, OP_END);
+}
+
+/* Copy NBYTES (> 0) from constant SRC to constant DST using i32 local LOC_I. */
+static int am_copy_bytes(Sink *s, uint32_t dst, uint32_t src, uint32_t nbytes, uint32_t loc_i) {
+  return i32_const(s, 0) && op2(s, OP_LOCAL_SET, loc_i) &&
+         put_byte(s, OP_LOOP) && put_byte(s, TYPE_EMPTY) &&
+         i32_const(s, dst) && op2(s, OP_LOCAL_GET, loc_i) && put_byte(s, OP_I32_ADD) &&
+         i32_const(s, src) && op2(s, OP_LOCAL_GET, loc_i) && put_byte(s, OP_I32_ADD) &&
+         mem_op(s, OP_I32_LOAD8_U, 0, 0) && mem_op(s, OP_I32_STORE8, 0, 0) &&
+         op2(s, OP_LOCAL_GET, loc_i) && i32_const(s, 1) && put_byte(s, OP_I32_ADD) &&
+         op2(s, OP_LOCAL_TEE, loc_i) && i32_const(s, nbytes) && put_byte(s, OP_I32_LT_U) &&
+         op2(s, OP_BR_IF, 0) && put_byte(s, OP_END);
+}
+
+/* Write constant byte string STR[0..LEN-1] to DST. */
+static int am_store_str(Sink *s, uint32_t dst, const char *str, size_t len) {
+  size_t k;
+  int ok = 1;
+  for (k = 0; k < len && ok; k++) {
+    ok = i32_const(s, dst + (uint32_t)k) && i32_const(s, (unsigned char)str[k]) &&
+         mem_op(s, OP_I32_STORE8, 0, 0);
+  }
+  return ok;
+}
+
+/* Write i64 local LOC64 as 8 big-endian bytes to constant DST. */
+static int am_store_be64(Sink *s, uint32_t dst, uint32_t loc64) {
+  unsigned k;
+  int ok = 1;
+  for (k = 0; k < 8u && ok; k++) {
+    unsigned sh = 56u - 8u * k;
+    ok = i32_const(s, dst + k) && op2(s, OP_LOCAL_GET, loc64) &&
+         (sh == 0u || (i64_const(s, sh) && put_byte(s, OP_I64_SHR_U))) &&
+         mem_op(s, OP_I64_STORE8, 0, 0);
+  }
+  return ok;
+}
+
+/* Write low 32 bits of i64 local LOC64 as 4 big-endian bytes to constant DST. */
+static int am_store_be32_from64(Sink *s, uint32_t dst, uint32_t loc64) {
+  unsigned k;
+  int ok = 1;
+  for (k = 0; k < 4u && ok; k++) {
+    unsigned sh = 24u - 8u * k;
+    ok = i32_const(s, dst + k) && op2(s, OP_LOCAL_GET, loc64) &&
+         (sh == 0u || (i64_const(s, sh) && put_byte(s, OP_I64_SHR_U))) &&
+         mem_op(s, OP_I64_STORE8, 0, 0);
+  }
+  return ok;
+}
+
+/* Copy 32-byte SHA-256 H0 from wf blob into WF_AM_ST (both 8-aligned). */
+static int am_sha_init(Sink *s) {
+  uint32_t k;
+  int ok = 1;
+  for (k = 0; k < 32u && ok; k += 8u) {
+    ok = i32_const(s, WF_AM_ST + k) &&
+         i32_const(s, WF_AM_MEM_BASE + WF_OFF_SHA_H0 + k) &&
+         mem_op(s, OP_I64_LOAD, ALIGN_WORD, 0) &&
+         mem_op(s, OP_I64_STORE, ALIGN_WORD, 0);
+  }
+  return ok;
+}
+
+/* Write 8 u32-LE state words from WF_AM_ST as 32 big-endian bytes to DST. */
+static int am_sha_final(Sink *s, uint32_t dst, uint32_t loc_i, uint32_t loc_w) {
+  return i32_const(s, 0) && op2(s, OP_LOCAL_SET, loc_i) &&
+         put_byte(s, OP_LOOP) && put_byte(s, TYPE_EMPTY) &&
+         i32_const(s, WF_AM_ST) && op2(s, OP_LOCAL_GET, loc_i) && put_byte(s, OP_I32_ADD) &&
+         mem_op(s, OP_I32_LOAD, 2, 0) && op2(s, OP_LOCAL_SET, loc_w) &&
+         i32_const(s, dst) && op2(s, OP_LOCAL_GET, loc_i) && put_byte(s, OP_I32_ADD) &&
+         op2(s, OP_LOCAL_GET, loc_w) && i32_const(s, 24) && put_byte(s, OP_I32_SHR_U) &&
+         mem_op(s, OP_I32_STORE8, 0, 0) &&
+         i32_const(s, dst + 1u) && op2(s, OP_LOCAL_GET, loc_i) && put_byte(s, OP_I32_ADD) &&
+         op2(s, OP_LOCAL_GET, loc_w) && i32_const(s, 16) && put_byte(s, OP_I32_SHR_U) &&
+         mem_op(s, OP_I32_STORE8, 0, 0) &&
+         i32_const(s, dst + 2u) && op2(s, OP_LOCAL_GET, loc_i) && put_byte(s, OP_I32_ADD) &&
+         op2(s, OP_LOCAL_GET, loc_w) && i32_const(s, 8) && put_byte(s, OP_I32_SHR_U) &&
+         mem_op(s, OP_I32_STORE8, 0, 0) &&
+         i32_const(s, dst + 3u) && op2(s, OP_LOCAL_GET, loc_i) && put_byte(s, OP_I32_ADD) &&
+         op2(s, OP_LOCAL_GET, loc_w) &&
+         mem_op(s, OP_I32_STORE8, 0, 0) &&
+         op2(s, OP_LOCAL_GET, loc_i) && i32_const(s, 4) && put_byte(s, OP_I32_ADD) &&
+         op2(s, OP_LOCAL_TEE, loc_i) && i32_const(s, 32) && put_byte(s, OP_I32_LT_U) &&
+         op2(s, OP_BR_IF, 0) && put_byte(s, OP_END);
+}
+
+/* S5 U4c (D7, D8): zero-trap live self-amendment entry () -> (i64, i64). */
+static int part_amend(Sink *s, const void *arg) {
+  const IrProgram *prog = arg;
+  uint64_t fb = FUNC_ENTRY + prog->func_count;
+  enum {
+    L_EPOCH = 0,
+    L_RULESET = 1,
+    L_T = 2,
+    L_N = 3,
+    L_PC = 4,
+    L_CUR = 5,
+    L_I = 6,
+    L_J = 7,
+    L_NB = 8,
+    L_LEN = 9,
+    L_W = 10
+  };
+  int ok;
+  s->base = 0;
+  /* 2 local groups: 6 i64 (0..5) and 5 i32 (6..10). */
+  ok = put_uleb(s, 2) &&
+       put_uleb(s, 6) && put_byte(s, TYPE_I64) &&
+       put_uleb(s, 5) && put_byte(s, TYPE_I32);
+
+  /* 1. Meter prologue ($steps := 1) and budget test -> (2, WF_AMEND_COST). */
+  ok = ok && (s->meter == 0u || (i64_const(s, 1) && op2(s, OP_GLOBAL_SET, 1))) &&
+       budget_test(s, WF_AMEND_COST);
+
+  /* Load packet header fields from WF_AM_BUF. */
+  ok = ok &&
+       i32_const(s, WF_AM_BUF + WF_AM_OFF_EPOCH) && mem_op(s, OP_I64_LOAD, ALIGN_WORD, 0) &&
+       op2(s, OP_LOCAL_SET, L_EPOCH) &&
+       i32_const(s, WF_AM_BUF + WF_AM_OFF_RULESET) && mem_op(s, OP_I64_LOAD, ALIGN_WORD, 0) &&
+       op2(s, OP_LOCAL_SET, L_RULESET) &&
+       i32_const(s, WF_AM_BUF + WF_AM_OFF_T) && mem_op(s, OP_I64_LOAD32_U, 2, 0) &&
+       op2(s, OP_LOCAL_SET, L_T) &&
+       i32_const(s, WF_AM_BUF + WF_AM_OFF_N) && mem_op(s, OP_I64_LOAD32_U, 2, 0) &&
+       op2(s, OP_LOCAL_SET, L_N) &&
+       i32_const(s, WF_AM_BUF + WF_AM_OFF_PC) && mem_op(s, OP_I64_LOAD32_U, 2, 0) &&
+       op2(s, OP_LOCAL_SET, L_PC);
+
+  /* 2. c1: next_epoch != slot.epoch + 1 || slot.epoch == -1 -> (1, 1). */
+  ok = ok && (s->meter == 0u || meter_add(s, 1)) &&
+       i32_const(s, 8u * (uint32_t)GOV_W_EPOCH) && mem_op(s, OP_I64_LOAD, ALIGN_WORD, 0) &&
+       op2(s, OP_LOCAL_TEE, L_CUR) && i64_const(s, ~(uint64_t)0) && put_byte(s, OP_I64_EQ) &&
+       op2(s, OP_LOCAL_GET, L_EPOCH) && op2(s, OP_LOCAL_GET, L_CUR) && i64_const(s, 1) &&
+       put_byte(s, OP_I64_ADD) && put_byte(s, OP_I64_NE) && put_byte(s, OP_I32_OR) &&
+       am_refuse_if(s, 1);
+
+  /* 3. c2: t < 2 -> (1, 2). */
+  ok = ok && (s->meter == 0u || meter_add(s, 1)) &&
+       op2(s, OP_LOCAL_GET, L_T) && i64_const(s, 2) && put_byte(s, OP_I64_LT_U) &&
+       am_refuse_if(s, 2);
+
+  /* 4. c3: n > 64 || t > n -> (1, 3). */
+  ok = ok && (s->meter == 0u || meter_add(s, 1)) &&
+       op2(s, OP_LOCAL_GET, L_N) && i64_const(s, GOV_MAX_MEMBERS) && put_byte(s, OP_I64_GT_U) &&
+       op2(s, OP_LOCAL_GET, L_T) && op2(s, OP_LOCAL_GET, L_N) && put_byte(s, OP_I64_GT_U) &&
+       put_byte(s, OP_I32_OR) && am_refuse_if(s, 3);
+
+  /* 5. c4: 2 * t <= n -> (1, 4). */
+  ok = ok && (s->meter == 0u || meter_add(s, 1)) &&
+       op2(s, OP_LOCAL_GET, L_T) && op2(s, OP_LOCAL_GET, L_T) && put_byte(s, OP_I64_ADD) &&
+       op2(s, OP_LOCAL_GET, L_N) && put_byte(s, OP_I64_LE_U) && am_refuse_if(s, 4);
+
+  /* 6. c5: ruleset >= slot.rulesets -> (1, 5). */
+  ok = ok && (s->meter == 0u || meter_add(s, 1)) &&
+       op2(s, OP_LOCAL_GET, L_RULESET) &&
+       i32_const(s, 8u * (uint32_t)GOV_W_RULESETS) && mem_op(s, OP_I64_LOAD, ALIGN_WORD, 0) &&
+       put_byte(s, OP_I64_GE_U) && am_refuse_if(s, 5);
+
+  /* 7. c6: param_count > 64 -> (1, 6). */
+  ok = ok && (s->meter == 0u || meter_add(s, 1)) &&
+       op2(s, OP_LOCAL_GET, L_PC) && i64_const(s, GOV_MAX_PARAMS) && put_byte(s, OP_I64_GT_U) &&
+       am_refuse_if(s, 6);
+
+  /* 8. c7: secp_decompress new group key -> (1, 7). */
+  ok = ok && (s->meter == 0u || meter_add(s, WF_DEC_STEPS)) &&
+       i32_const(s, WF_AM_PT) &&
+       i32_const(s, WF_AM_BUF + WF_AM_OFF_GROUP) &&
+       i32_const(s, WF_AM_MEM_BASE + WF_OFF_MOD_FP) &&
+       op2(s, OP_CALL, fb + WF_FN_SECP_DECOMPRESS) &&
+       put_byte(s, OP_I32_EQZ) && am_refuse_if(s, 7);
+
+  /* 9. Canonical constitution_hash -> WF_AM_CHASH. */
+  ok = ok && am_zero_u64(s, WF_AM_PRE, 2176u, L_I) &&
+       am_store_str(s, WF_AM_PRE + 0u, "bylaw-const-v1", 14u) &&
+       am_store_be64(s, WF_AM_PRE + 14u, L_EPOCH) &&
+       am_store_be32_from64(s, WF_AM_PRE + 22u, L_T) &&
+       am_store_be32_from64(s, WF_AM_PRE + 26u, L_N) &&
+       am_copy_bytes(s, WF_AM_PRE + 30u, WF_AM_BUF + WF_AM_OFF_GROUP, 33u, L_I) &&
+       am_copy_bytes(s, WF_AM_PRE + 63u, WF_AM_BUF + WF_AM_OFF_MHASH, 32u, L_I) &&
+       am_store_be64(s, WF_AM_PRE + 95u, L_RULESET) &&
+       am_store_be32_from64(s, WF_AM_PRE + 103u, L_PC);
+
+  /* Copy 32 * pc param bytes from WF_AM_BUF + WF_AM_OFF_PARAMS to WF_AM_PRE + 107. */
+  ok = ok && op2(s, OP_LOCAL_GET, L_PC) && put_byte(s, OP_I32_WRAP_I64) &&
+       i32_const(s, 5) && put_byte(s, OP_I32_SHL) && op2(s, OP_LOCAL_SET, L_W) &&
+       i32_const(s, 0) && op2(s, OP_LOCAL_SET, L_I) &&
+       put_byte(s, OP_BLOCK) && put_byte(s, TYPE_EMPTY) &&
+       put_byte(s, OP_LOOP) && put_byte(s, TYPE_EMPTY) &&
+       op2(s, OP_LOCAL_GET, L_I) && op2(s, OP_LOCAL_GET, L_W) && put_byte(s, OP_I32_GE_U) &&
+       op2(s, OP_BR_IF, 1) &&
+       i32_const(s, WF_AM_PRE + 107u) && op2(s, OP_LOCAL_GET, L_I) && put_byte(s, OP_I32_ADD) &&
+       i32_const(s, WF_AM_BUF + WF_AM_OFF_PARAMS) && op2(s, OP_LOCAL_GET, L_I) &&
+       put_byte(s, OP_I32_ADD) &&
+       mem_op(s, OP_I64_LOAD, 0, 0) && mem_op(s, OP_I64_STORE, 0, 0) &&
+       op2(s, OP_LOCAL_GET, L_I) && i32_const(s, 8) && put_byte(s, OP_I32_ADD) &&
+       op2(s, OP_LOCAL_SET, L_I) && op2(s, OP_BR, 0) &&
+       put_byte(s, OP_END) && put_byte(s, OP_END);
+
+  /* Pad constitution preimage: 0x80 at L_LEN = 107 + 32*pc; nb = (L_LEN + 72) >> 6. */
+  ok = ok && i32_const(s, 107) && op2(s, OP_LOCAL_GET, L_W) && put_byte(s, OP_I32_ADD) &&
+       op2(s, OP_LOCAL_SET, L_LEN) &&
+       i32_const(s, WF_AM_PRE) && op2(s, OP_LOCAL_GET, L_LEN) && put_byte(s, OP_I32_ADD) &&
+       i32_const(s, 0x80) && mem_op(s, OP_I32_STORE8, 0, 0) &&
+       op2(s, OP_LOCAL_GET, L_LEN) && i32_const(s, 72) && put_byte(s, OP_I32_ADD) &&
+       i32_const(s, 6) && put_byte(s, OP_I32_SHR_U) && op2(s, OP_LOCAL_SET, L_NB) &&
+       op2(s, OP_LOCAL_GET, L_LEN) && i32_const(s, 3) && put_byte(s, OP_I32_SHL) &&
+       op2(s, OP_LOCAL_SET, L_W) &&
+       i32_const(s, WF_AM_PRE - 4u) &&
+       op2(s, OP_LOCAL_GET, L_NB) && i32_const(s, 6) && put_byte(s, OP_I32_SHL) &&
+       put_byte(s, OP_I32_ADD) && op2(s, OP_LOCAL_SET, L_J) &&
+       op2(s, OP_LOCAL_GET, L_J) && op2(s, OP_LOCAL_GET, L_W) && i32_const(s, 24) &&
+       put_byte(s, OP_I32_SHR_U) && mem_op(s, OP_I32_STORE8, 0, 0) &&
+       op2(s, OP_LOCAL_GET, L_J) && op2(s, OP_LOCAL_GET, L_W) && i32_const(s, 16) &&
+       put_byte(s, OP_I32_SHR_U) && mem_op(s, OP_I32_STORE8, 0, 1) &&
+       op2(s, OP_LOCAL_GET, L_J) && op2(s, OP_LOCAL_GET, L_W) && i32_const(s, 8) &&
+       put_byte(s, OP_I32_SHR_U) && mem_op(s, OP_I32_STORE8, 0, 2) &&
+       op2(s, OP_LOCAL_GET, L_J) && op2(s, OP_LOCAL_GET, L_W) &&
+       mem_op(s, OP_I32_STORE8, 0, 3);
+
+  /* Dynamic meter +L_NB, then stream L_NB SHA-256 blocks -> WF_AM_CHASH. */
+  ok = ok && (s->meter == 0u ||
+              (op2(s, OP_GLOBAL_GET, 1) && op2(s, OP_LOCAL_GET, L_NB) &&
+               put_byte(s, OP_I64_EXTEND_I32_U) && put_byte(s, OP_I64_ADD) &&
+               op2(s, OP_GLOBAL_SET, 1))) &&
+       am_sha_init(s) &&
+       i32_const(s, 0) && op2(s, OP_LOCAL_SET, L_I) &&
+       put_byte(s, OP_LOOP) && put_byte(s, TYPE_EMPTY) &&
+       i32_const(s, WF_AM_ST) &&
+       i32_const(s, WF_AM_PRE) && op2(s, OP_LOCAL_GET, L_I) && i32_const(s, 6) &&
+       put_byte(s, OP_I32_SHL) && put_byte(s, OP_I32_ADD) &&
+       op2(s, OP_CALL, fb + WF_FN_SHA256_BLOCK) &&
+       op2(s, OP_LOCAL_GET, L_I) && i32_const(s, 1) && put_byte(s, OP_I32_ADD) &&
+       op2(s, OP_LOCAL_TEE, L_I) && op2(s, OP_LOCAL_GET, L_NB) && put_byte(s, OP_I32_LT_U) &&
+       op2(s, OP_BR_IF, 0) && put_byte(s, OP_END) &&
+       am_sha_final(s, WF_AM_CHASH, L_I, L_W);
+
+  /* 10. Canonical amend_msg -> WF_AM_MSG (86 bytes, 2 blocks, bitlen 688 = 0x02B0). */
+  ok = ok && am_zero_u64(s, WF_AM_MPRE, 128u, L_I) &&
+       am_store_str(s, WF_AM_MPRE + 0u, "bylaw-amend-v1", 14u) &&
+       am_copy_bytes(s, WF_AM_MPRE + 14u, GOV_AT_HASH, 32u, L_I) &&
+       am_store_be64(s, WF_AM_MPRE + 46u, L_EPOCH) &&
+       am_copy_bytes(s, WF_AM_MPRE + 54u, WF_AM_CHASH, 32u, L_I) &&
+       i32_const(s, WF_AM_MPRE + 86u) && i32_const(s, 0x80) && mem_op(s, OP_I32_STORE8, 0, 0) &&
+       i32_const(s, WF_AM_MPRE + 126u) && i32_const(s, 0x02) && mem_op(s, OP_I32_STORE8, 0, 0) &&
+       i32_const(s, WF_AM_MPRE + 127u) && i32_const(s, 0xB0) && mem_op(s, OP_I32_STORE8, 0, 0) &&
+       (s->meter == 0u || meter_add(s, 2)) &&
+       am_sha_init(s) &&
+       i32_const(s, WF_AM_ST) && i32_const(s, WF_AM_MPRE) &&
+       op2(s, OP_CALL, fb + WF_FN_SHA256_BLOCK) &&
+       i32_const(s, WF_AM_ST) && i32_const(s, WF_AM_MPRE + 64u) &&
+       op2(s, OP_CALL, fb + WF_FN_SHA256_BLOCK) &&
+       am_sha_final(s, WF_AM_MSG, L_I, L_W);
+
+  /* 11. c8: frost_verify against CURRENT slot group key -> (1, 8). */
+  ok = ok && (s->meter == 0u || meter_add(s, WF_VERIFY_STEPS)) &&
+       i32_const(s, GOV_AT_GROUP) &&
+       i32_const(s, WF_AM_MSG) &&
+       i32_const(s, 32) &&
+       i32_const(s, WF_AM_BUF + WF_AM_OFF_SIG) &&
+       op2(s, OP_CALL, fb + WF_FN_FROST_VERIFY) &&
+       put_byte(s, OP_I32_EQZ) && am_refuse_if(s, 8);
+
+  /* 12. Commit slot (only after all 8 checks pass; GOV_W_RULESETS unchanged). */
+  ok = ok && (s->meter == 0u || meter_add(s, 1)) &&
+       i32_const(s, 8u * (uint32_t)GOV_W_EPOCH) && op2(s, OP_LOCAL_GET, L_EPOCH) &&
+       mem_op(s, OP_I64_STORE, ALIGN_WORD, 0) &&
+       i32_const(s, 8u * (uint32_t)GOV_W_RULESET) && op2(s, OP_LOCAL_GET, L_RULESET) &&
+       mem_op(s, OP_I64_STORE, ALIGN_WORD, 0) &&
+       i32_const(s, 8u * (uint32_t)GOV_W_PARAM_COUNT) && op2(s, OP_LOCAL_GET, L_PC) &&
+       mem_op(s, OP_I64_STORE, ALIGN_WORD, 0) &&
+       i32_const(s, 8u * (uint32_t)GOV_W_T) && op2(s, OP_LOCAL_GET, L_T) &&
+       mem_op(s, OP_I64_STORE, ALIGN_WORD, 0) &&
+       i32_const(s, 8u * (uint32_t)GOV_W_N) && op2(s, OP_LOCAL_GET, L_N) &&
+       mem_op(s, OP_I64_STORE, ALIGN_WORD, 0) &&
+       am_copy_bytes(s, GOV_AT_GROUP, WF_AM_BUF + WF_AM_OFF_GROUP, 33u, L_I) &&
+       am_copy_bytes(s, GOV_AT_MEMBERS_HASH, WF_AM_BUF + WF_AM_OFF_MHASH, 32u, L_I) &&
+       am_copy_bytes(s, GOV_AT_HASH, WF_AM_CHASH, 32u, L_I) &&
+       am_zero_u64(s, GOV_AT_PARAMS, 2048u, L_I);
+
+  /* Byte-reverse each active param (BE -> limb-LE) into GOV_AT_PARAMS. */
+  ok = ok && op2(s, OP_LOCAL_GET, L_PC) && put_byte(s, OP_I32_WRAP_I64) &&
+       i32_const(s, 5) && put_byte(s, OP_I32_SHL) && op2(s, OP_LOCAL_SET, L_W) &&
+       i32_const(s, 0) && op2(s, OP_LOCAL_SET, L_I) &&
+       put_byte(s, OP_BLOCK) && put_byte(s, TYPE_EMPTY) &&
+       put_byte(s, OP_LOOP) && put_byte(s, TYPE_EMPTY) &&
+       op2(s, OP_LOCAL_GET, L_I) && op2(s, OP_LOCAL_GET, L_W) && put_byte(s, OP_I32_GE_U) &&
+       op2(s, OP_BR_IF, 1) &&
+       i32_const(s, 0) && op2(s, OP_LOCAL_SET, L_J) &&
+       put_byte(s, OP_LOOP) && put_byte(s, TYPE_EMPTY) &&
+       i32_const(s, GOV_AT_PARAMS) && op2(s, OP_LOCAL_GET, L_I) && put_byte(s, OP_I32_ADD) &&
+       op2(s, OP_LOCAL_GET, L_J) && put_byte(s, OP_I32_ADD) &&
+       i32_const(s, WF_AM_BUF + WF_AM_OFF_PARAMS + 31u) && op2(s, OP_LOCAL_GET, L_I) &&
+       put_byte(s, OP_I32_ADD) && op2(s, OP_LOCAL_GET, L_J) && put_byte(s, OP_I32_SUB) &&
+       mem_op(s, OP_I32_LOAD8_U, 0, 0) && mem_op(s, OP_I32_STORE8, 0, 0) &&
+       op2(s, OP_LOCAL_GET, L_J) && i32_const(s, 1) && put_byte(s, OP_I32_ADD) &&
+       op2(s, OP_LOCAL_TEE, L_J) && i32_const(s, 32) && put_byte(s, OP_I32_LT_U) &&
+       op2(s, OP_BR_IF, 0) && put_byte(s, OP_END) &&
+       op2(s, OP_LOCAL_GET, L_I) && i32_const(s, 32) && put_byte(s, OP_I32_ADD) &&
+       op2(s, OP_LOCAL_SET, L_I) && op2(s, OP_BR, 0) &&
+       put_byte(s, OP_END) && put_byte(s, OP_END);
+
+  /* Return (0, next_epoch). */
+  return ok && i64_const(s, WASM_OK) && op2(s, OP_LOCAL_GET, L_EPOCH) && put_byte(s, OP_END);
+}
+
 static int part_types(Sink *s, const void *arg) {
   const IrProgram *prog = arg;
+  int gov = prog->heap_base != 0u;
   size_t i;
   size_t k;
   /* S4 U3a (D1): type 0 is the import () -> i64, type 1 the allocator. */
-  int ok = put_uleb(s, 2u + prog->func_count) && put_byte(s, TYPE_FUNC) && put_uleb(s, 0) && put_uleb(s, 1) &&
-           put_byte(s, TYPE_I64) && put_byte(s, TYPE_FUNC) && put_uleb(s, 1) && put_byte(s, TYPE_I32) &&
-           put_uleb(s, 1) && put_byte(s, TYPE_I64);
+  int ok = put_uleb(s, 2u + prog->func_count + (gov ? (uint64_t)WF_FUNC_COUNT + 1u : 0u)) &&
+           put_byte(s, TYPE_FUNC) && put_uleb(s, 0) && put_uleb(s, 1) && put_byte(s, TYPE_I64) &&
+           put_byte(s, TYPE_FUNC) && put_uleb(s, 1) && put_byte(s, TYPE_I32) && put_uleb(s, 1) &&
+           put_byte(s, TYPE_I64);
   for (i = 0; i < prog->func_count && ok; i++) {
     ok = put_byte(s, TYPE_FUNC) && put_uleb(s, wasm_width(&prog->funcs[i]));
     for (k = 0; k < wasm_width(&prog->funcs[i]) && ok; k++) ok = put_byte(s, TYPE_I64);
     ok = ok && put_uleb(s, 2) && put_byte(s, TYPE_I64) && put_byte(s, TYPE_I64);
+  }
+  if (gov && ok) {
+    unsigned char tbuf[256];
+    WfBuf wb = {tbuf, 0, sizeof tbuf, 1};
+    ok = wf_types(&wb) && put_bytes_raw(s, wb.p, wb.len) &&
+         put_byte(s, TYPE_FUNC) && put_uleb(s, 0) && put_uleb(s, 2) &&
+         put_byte(s, TYPE_I64) && put_byte(s, TYPE_I64);
   }
   return ok;
 }
@@ -497,9 +874,16 @@ static int part_imports(Sink *s, const void *arg) {
 
 static int part_functions(Sink *s, const void *arg) {
   const IrProgram *prog = arg;
+  int gov = prog->heap_base != 0u;
   size_t i;
-  int ok = put_uleb(s, 1u + prog->func_count);
+  int ok = put_uleb(s, 1u + prog->func_count + (gov ? (uint64_t)WF_FUNC_COUNT + 1u : 0u));
   for (i = 0; i <= prog->func_count && ok; i++) ok = put_uleb(s, FUNC_ALLOC + i); /* S4 U3a: function I, type I */
+  if (gov && ok) {
+    unsigned t0 = 2u + (unsigned)prog->func_count;
+    unsigned k;
+    for (k = 0; k < WF_FUNC_COUNT && ok; k++) ok = put_uleb(s, wf_func_type(k, t0));
+    ok = ok && put_uleb(s, t0 + (unsigned)WF_FUNC_COUNT);
+  }
   return ok;
 }
 
@@ -512,7 +896,7 @@ static int part_memory(Sink *s, const void *arg) {
   size_t k;
   for (k = 0; k < prog->func_count; k++)
     bytes = prog->funcs[k].heap_bytes > bytes ? prog->funcs[k].heap_bytes : bytes;
-  pages = (bytes + 65535u) >> 16;
+  pages = (bytes + heap_start(prog) + 65535u) >> 16;
   return put_uleb(s, 1) && put_byte(s, 1) && put_uleb(s, pages) && put_uleb(s, pages);
 }
 
@@ -522,22 +906,30 @@ static int put_global(Sink *s, unsigned mut, uint64_t value) {
 
 /* Global 0: the heap pointer. S4 U2 (D3): with the meter, global 1 ($steps),
    a mutable i64 with the start value 0. S4 U4 (Q-S4-2 (a)): global
-   1 + meter + K is the immutable i64 bound of entry K (`NAME$cost`). */
+   1 + meter + K is the immutable i64 bound of entry K (`NAME$cost`).
+   S5 U4c (D5): when governed, +2 immutable globals: amend$cost (i64) and amend_buf (i32). */
 static int part_global(Sink *s, const void *arg) {
   const IrProgram *prog = arg;
+  int gov = prog->heap_base != 0u;
   size_t i;
-  int ok = put_uleb(s, 1u + s->meter + prog->func_count) && put_global(s, 1, 0) &&
-           (s->meter == 0u || put_global(s, 1, 0));
+  int ok = put_uleb(s, 1u + s->meter + prog->func_count + (gov ? 2u : 0u)) &&
+           put_global(s, 1, 0) && (s->meter == 0u || put_global(s, 1, 0));
   for (i = 0; i < prog->func_count && ok; i++) ok = put_global(s, 0, prog->funcs[i].steps);
+  if (gov && ok) {
+    ok = put_global(s, 0, WF_AMEND_COST) &&
+         put_byte(s, TYPE_I32) && put_byte(s, 0) && i32_const(s, WF_AM_BUF) && put_byte(s, OP_END);
+  }
   return ok;
 }
 
 static int part_exports(Sink *s, const void *arg) {
   const IrProgram *prog = arg;
   const char *memory_name = "memory";
+  int gov = prog->heap_base != 0u;
   size_t i;
-  /* S4 U2 (D3): + `$steps`. S4 U4 (Q-S4-2 (a)): + `NAME$cost` per entry. */
-  int ok = put_uleb(s, 2u * prog->func_count + 1u + s->meter);
+  /* S4 U2 (D3): + `$steps`. S4 U4 (Q-S4-2 (a)): + `NAME$cost` per entry.
+     S5 U4c (D5): + `amend`, `amend_buf`, `amend$cost` when governed. */
+  int ok = put_uleb(s, 2u * prog->func_count + 1u + s->meter + (gov ? 3u : 0u));
   for (i = 0; i < prog->func_count && ok; i++) {
     const char *name = prog->funcs[i].name;
     /* '$' cannot occur in a source identifier. */
@@ -551,15 +943,57 @@ static int part_exports(Sink *s, const void *arg) {
   /* S4 U4 (Q-S4-2 (a)): `NAME$cost`, kind 3 (global), index 1 + meter + K. */
   for (i = 0; i < prog->func_count && ok; i++)
     ok = put_cost_name(s, prog->funcs[i].name) && put_byte(s, 3) && put_uleb(s, 1u + s->meter + i);
+  if (gov && ok) {
+    int clash = amend_clashes(prog);
+    uint64_t g_ac = 1u + (uint64_t)s->meter + (uint64_t)prog->func_count;
+    ok = put_name(s, clash ? "$amend" : "amend") && put_byte(s, 0) &&
+         put_uleb(s, FUNC_ENTRY + prog->func_count + WF_FUNC_COUNT) &&
+         put_name(s, clash ? "$amend_buf" : "amend_buf") && put_byte(s, 3) &&
+         put_uleb(s, g_ac + 1u) &&
+         put_name(s, clash ? "$amend$cost" : "amend$cost") && put_byte(s, 3) &&
+         put_uleb(s, g_ac);
+  }
   return ok;
 }
 
 static int part_code(Sink *s, const void *arg) {
   const IrProgram *prog = arg;
+  int gov = prog->heap_base != 0u;
   size_t i;
-  int ok = put_uleb(s, 1u + prog->func_count) && sized(s, part_alloc, NULL);
+  int ok = put_uleb(s, 1u + prog->func_count + (gov ? (uint64_t)WF_FUNC_COUNT + 1u : 0u)) &&
+           sized(s, part_alloc, NULL);
   for (i = 0; i < prog->func_count && ok; i++) ok = sized(s, part_entry, &prog->funcs[i]);
+  if (gov && ok) {
+    unsigned char *cbuf = malloc(65536u);
+    if (cbuf == NULL) {
+      fputs("langc: OOM: cannot allocate the FROST verifier code buffer\n", s->err);
+      return 0;
+    }
+    {
+      WfBuf wb = {cbuf, 0, 65536u, 1};
+      uint32_t fb = (uint32_t)(FUNC_ENTRY + prog->func_count);
+      uint32_t tb = (uint32_t)(2u + prog->func_count);
+      int built = wf_code(&wb, fb, tb, (uint32_t)WF_AM_MEM_BASE);
+      if (!built)
+        fputs("langc: INTERNAL: the FROST verifier code does not fit in 65536 bytes\n", s->err);
+      ok = built && put_bytes_raw(s, wb.p, wb.len);
+    }
+    free(cbuf);
+    ok = ok && sized(s, part_amend, prog);
+  }
   return ok;
+}
+
+/* S5 U4a (D6), U4c (D4): Section 11 active data segment at offset 0 of memory 0
+   holding slot bytes followed by wf_data blob. No DataCount section (id 12). */
+static int part_data(Sink *s, const void *arg) {
+  const IrProgram *prog = arg;
+  unsigned char blob[WF_DATA_BYTES];
+  uint64_t i;
+  int ok = wf_data(blob) && put_uleb(s, 1) && put_byte(s, 0) && i32_const(s, 0) &&
+           put_byte(s, OP_END) && put_uleb(s, prog->heap_base + (uint64_t)WF_DATA_BYTES);
+  for (i = 0; i < prog->heap_base && ok; i++) ok = put_byte(s, prog->data[i]);
+  return ok && put_bytes_raw(s, blob, sizeof blob);
 }
 
 int target_abi_line(const IrFunc *fn, FILE *out, FILE *err) {
@@ -572,14 +1006,15 @@ int target_abi_line(const IrFunc *fn, FILE *out, FILE *err) {
    part is the module bytes with the meter (global 1, `$steps`, the meter code). */
 int target_write(const IrProgram *prog, TargetPart part, FILE *out, FILE *err) {
   static const unsigned char header[8] = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
-  Sink s = {out, 0, err, 0, part == TARGET_PART_METER ? 1u : 0u};
+  Sink s = {out, 0, err, 0, part == TARGET_PART_METER ? 1u : 0u, heap_start(prog)};
   size_t i;
   int ok = 1;
   for (i = 0; i < sizeof header && ok; i++) ok = put_byte(&s, header[i]);
   ok = ok && section(&s, SECTION_TYPE, part_types, prog) && section(&s, SECTION_IMPORT, part_imports, NULL) &&
        section(&s, SECTION_FUNCTION, part_functions, prog) &&
        section(&s, SECTION_MEMORY, part_memory, prog) && section(&s, SECTION_GLOBAL, part_global, prog) &&
-       section(&s, SECTION_EXPORT, part_exports, prog) && section(&s, SECTION_CODE, part_code, prog);
+       section(&s, SECTION_EXPORT, part_exports, prog) && section(&s, SECTION_CODE, part_code, prog) &&
+       (prog->heap_base == 0u || section(&s, SECTION_DATA, part_data, prog));
   if (!ok && ferror(out)) fputs("langc: IO: -: cannot write the wasm module\n", err);
   return ok;
 }

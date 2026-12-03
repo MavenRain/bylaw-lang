@@ -57,7 +57,9 @@ declare a family, so the family must be here.
 ## How to replace the domain
 
 1. Write your families and definitions in `domain/domain.lang`. Keep the
-   names apart from the core names in `README.md`.
+   names apart from the core names in `README.md`, the governance
+   readers `govEpoch`, `govRuleset` and `govParam`, and the keywords
+   `constitution` and `amendment` (S5).
 2. Change the examples and the tests that use the sample names:
    `examples/algebra.lang`, `examples/inventory.lang`,
    `examples/laws.lang`, `test/eval/expect.txt`,
