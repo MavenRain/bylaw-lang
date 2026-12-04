@@ -1,0 +1,16 @@
+state State := makeState (left : Map Nat Nat) (right : Map Nat Nat)
+
+def init : State := makeState (mapSet mapEmpty 1 7) (mapSet mapEmpty 1 9)
+
+def swapMaps : Env -> State -> Entry (Prod State (List Out)) :=
+  fun (env : Env) (s : State) =>
+    ok (pair (makeState (mapSet (right s) 2 11) (left s)) nil)
+
+def leftOne : Env -> State -> Nat :=
+  fun (env : Env) (s : State) => mapGet (left s) 1
+
+def leftTwo : Env -> State -> Nat :=
+  fun (env : Env) (s : State) => mapGet (left s) 2
+
+def rightOne : Env -> State -> Nat :=
+  fun (env : Env) (s : State) => mapGet (right s) 1

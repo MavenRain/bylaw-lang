@@ -1,0 +1,14 @@
+-- S6 U3 (Q-S3-15 (a), Q-S6-5 (a)): scalar wrappers for Keccak-256, BN254 G1,
+-- zkKey and zkHpAt lowering on Wasm.
+def h2 : U256 -> U256 -> U256 := fun (a b : U256) => hash a b
+def g1Ok : U256 -> Flag := fun (y : U256) => option flagNo (fun (q : G1) => flagYes) (g1Of 1u y)
+def g1OfNat : Nat -> Flag := fun (n : Nat) => option flagNo (fun (q : G1) => u256Eq (g1Y q) (toU256 n)) (g1Of 1u (toU256 n))
+def g1Inf : Flag -> U256 := fun (f : Flag) => option 99u (fun (q : G1) => g1X q) (g1Of (flagIf f 0u 1u) 0u)
+def mulX : U256 -> U256 := fun (k : U256) => g1X (ecMul g1Gen k)
+def mulY : Nat -> U256 := fun (n : Nat) => g1Y (ecMul g1Gen (toU256 n))
+def addOnly : Flag -> U256 := fun (f : Flag) => g1X (ecAdd (flagIf f g1Gen (ecMul g1Gen 2u)) g1Gen)
+def addX : Nat -> U256 := fun (n : Nat) => g1X (ecAdd (ecMul g1Gen (toU256 n)) g1Gen)
+def addNegY : Flag -> U256 := fun (f : Flag) => g1Y (ecAdd g1Gen (ecMul g1Gen (flagIf f 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000000u 1u)))
+def keyOf : Nat -> U256 := fun (i : Nat) => zkKey i
+def hpX : U256 -> U256 := fun (w : U256) => g1X (zkHpAt g1Gen w)
+def hpY : Flag -> U256 := fun (f : Flag) => g1Y (zkHpAt (ecMul g1Gen (flagIf f 1u 2u)) 7u)

@@ -1,0 +1,30 @@
+-- S6 U4 (Q-S6-4 (a), D2..D9): bounded Map K V Wasm lowering across all 3
+-- key sorts (Nat, U256, Addr) and all 4 value sorts (Nat, Flag, U256, Addr),
+-- covering empty maps, sorted literals, overwrites, set-to-zero deletion,
+-- missing keys, lambda-bound keys in a fold, and conditional map branches.
+def eMap : Map Nat Nat := mapEmpty
+def mLit : Map Nat Nat := mapSet (mapSet (mapSet mapEmpty 5 50) 1 10) 3 30
+def aEmpty : Map Addr U256 := mapEmpty
+def uFlagLit : Map U256 Flag := mapSet mapEmpty 1u flagYes
+def nAddrLit : Map Nat Addr := mapSet mapEmpty 1 0x00000000000000000000000000000000000000bb
+def aNatEmpty : Map Addr Nat := mapEmpty
+def uNatEmpty : Map U256 Nat := mapEmpty
+def uKeys : List U256 := cons 1u (cons 18446744073709551616u (cons 0u nil))
+
+def mGetLit : (k : Nat) -> Nat := fun (k : Nat) => mapGet mLit k
+def mGetEmpty : (k : Nat) -> Nat := fun (k : Nat) => mapGet eMap k
+def mSetVal : (k : Nat) -> (v : Nat) -> Nat := fun (k v : Nat) => mapGet (mapSet eMap k v) k
+def mOver : (k : Nat) -> (q : Nat) -> (f : Flag) -> Nat := fun (k q : Nat) (f : Flag) =>
+  mapGet (mapSet (mapSet mLit k 99) k (flagIf f 77 0)) q
+def mAddr : (a : Addr) -> (b : Addr) -> (x : U256) -> U256 := fun (a b : Addr) (x : U256) =>
+  mapGet (mapSet (mapSet aEmpty a x) b 0u) a
+def mFlag : (k : U256) -> (f : Flag) -> (q : U256) -> Flag := fun (k : U256) (f : Flag) (q : U256) =>
+  mapGet (mapSet (mapSet uFlagLit k flagYes) k f) q
+def mAddrVal : (a : Addr) -> (q : Nat) -> Addr := fun (a : Addr) (q : Nat) =>
+  mapGet (mapSet nAddrLit 2 a) q
+def mAddrNat : (a : Addr) -> (n : Nat) -> (q : Addr) -> Nat := fun (a : Addr) (n : Nat) (q : Addr) =>
+  mapGet (mapSet aNatEmpty a n) q
+def mFold : (q : U256) -> (x : Nat) -> Nat := fun (q : U256) (x : Nat) =>
+  mapGet (fold (fun (k : U256) (m : Map U256 Nat) => mapSet m k x) uNatEmpty uKeys) q
+def mBranch : (f : Flag) -> (k : Nat) -> Nat := fun (f : Flag) (k : Nat) =>
+  mapGet (flagIf f mLit (mapSet eMap 2 22)) k

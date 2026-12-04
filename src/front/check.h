@@ -20,8 +20,16 @@ typedef enum {
    status 0 ok, 1 refused or 2 underfunded, Q-S4-5). */
 typedef enum {
   RESULT_VALUE,
-  RESULT_ENTRY
+  RESULT_ENTRY,
+  RESULT_HOOK /* S6 U5 (Q-S6-4 (a)): Entry (Prod State (List Out)) */
 } ResultForm;
+
+/* S6 U5 (Q-S6-4 (a)): opt-in contract entry shape for stateful programs. */
+typedef enum {
+  CONTRACT_NONE,
+  CONTRACT_VIEW,
+  CONTRACT_HOOK
+} ContractKind;
 
 /* An entry: a program definition of type Nat, Flag, U256 or Addr, or a
    function of such arguments to such a result. S4 U3b: the result can also
@@ -31,6 +39,7 @@ typedef struct {
   EntryKind param_kind[ENTRY_PARAMS_MAX];
   EntryKind result_kind;
   ResultForm result_form;
+  ContractKind contract; /* S6 U5: CONTRACT_NONE for plain entries */
 } Entry;
 
 /* Checks the domain declarations, then the program, into M. Returns 1, or 0

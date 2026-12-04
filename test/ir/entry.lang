@@ -1,6 +1,16 @@
--- The check accepts this program, but the entry scrutinee depends on n, so
--- an Entry value must exist at run time inside the entry. `langc ir` must
--- refuse it with REFUSE_ENTRY (S4 U3b: only the result of an entry can be
--- an Entry value).
+-- S6 U4 (D1): run-time Entry elimination via 3-arm IR_STMT_SWITCH (ok,
+-- refused, underfunded).
 def entryOf : (n : Nat) -> Nat := fun (n : Nat) =>
   entry (fun (x : Nat) => x) (fun (c : Nat) => c) (fun (c : Nat) => c) (flagIf (natAddOk n 1) (ok n) (refused 2))
+def entryAll : (n : Nat) -> Nat := fun (n : Nat) =>
+  entry
+    (fun (x : Nat) => x)
+    (fun (c : Nat) => flagIf (natAddOk c 100) (natAdd c 100) 0)
+    (fun (c : Nat) => flagIf (natAddOk c 200) (natAdd c 200) 0)
+    (flagIf (natLe n 5) (ok n) (flagIf (natLe n 9) (refused 7) (underfunded 9)))
+def entryWord : (n : Nat) -> (w : U256) -> U256 := fun (n : Nat) (w : U256) =>
+  entry
+    (fun (x : U256) => x)
+    (fun (c : Nat) => toU256 c)
+    (fun (c : Nat) => toU256 c)
+    (flagIf (natLe n 2) (ok w) (flagIf (natLe n 5) (refused 11) (underfunded 22)))

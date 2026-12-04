@@ -50,7 +50,7 @@ fact or general recursion. Recursion comes only from `fold` and `unfold`
 (F6, F7). The compiler writes the target; a program cannot.
 
 The domain file `domain/domain.lang` gives the fixed first definitions.
-Today it holds the kit sample. The S1 units replace it:
+It keeps the kit sample families and adds the S1 contract prelude:
 
 - `Empty` (`family Empty := emptyLoop (emptyOf : Empty)`, as in
   restrict-lang `domain/domain.lang`). `R.Dec` needs it (U4).
@@ -69,6 +69,9 @@ constitution and an RFC 9591 `FROST(secp256k1, SHA-256)` signature
 over `amend_msg` under the group key of the previous link. The checker
 refuses a bad chain with `REFUSE_GOV` (`docs/host/README.md`, section
 Governance). A program with no `constitution` is not governed.
+A program with top-level `state State` and `def init : State` is a
+stateful contract (S6 U5, Q-S6-4 (a)); see section 7 and
+`docs/host/README.md`, section Stateful contracts.
 
 ## 3. Type formers
 
@@ -210,24 +213,43 @@ An instance is a top-level definition whose type is a data type (F14).
 | A data type | a heap block: the tag, then the fields |
 | `U256` | four i64 limbs (O8, slice S3) |
 | `Addr` | four i64 limbs, as `U256` (slice S3) |
-| `Map K V` | open (`REFUSE_MAP`) |
+| `Map K V` | handle: `0` empty, `addr + 1` for a per-call 9-word `[next, k0..k3, v0..v3]` scratch overlay node, or `j + 2` for persistent table j (`MAP_CAP = 64` entries in a stateful contract; S6 U4, U5) |
 | Entry result | two i64 results, the status and the value: 0 `ok` (value, or pointer for `U256` or `Addr`), 1 `refused` (1-based bad argument position, or `refused c` from `Entry A`), 2 `underfunded` (required IR steps B from `env.budget_left`, or `underfunded n` from `Entry A`; S3, S4) |
 
-Lowering refuses the G1, `hash`, EC and zk operations with `REFUSE_WORD`
-until S6 (Q-S3-15 (a)), a run-time map with `REFUSE_MAP`, an `elim` on a
-run-time value with `REFUSE_ELIM` and a non-result `Entry` value at run
-time with `REFUSE_ENTRY` (HOST-LIMIT; S4 U3b, Q-S4-5 (a)).
+The G1, `hash`, EC and zk operations lower to zero-trap Wasm MVP code
+(S6, O9, Q-S3-15 (a)): Keccak-256, BN254 G1 and the bLSAG ring
+signature in `src/wasm_bn254.c`. Each call costs weighted `fe_mul` and
+`keccak_perm` ticks and has an exact static call depth (`langc cost`).
+Lowering refuses an `elim` on a run-time value with `REFUSE_ELIM`
+(HOST-LIMIT). Run-time `entry` elimination lowers via a
+3-arm switch and bounded `Map K V` lowers via scratch overlay nodes
+(S6 U4; type-check `REFUSE_MAP` stays for invalid key or value types).
 
 A governed module (S5, Q-S5-2 (a)) keeps the active constitution in a
 governance slot at linear memory 0 to 2231, from Section 11 data
-segment 0, before the per-call heap (13992). It embeds a zero-trap Wasm
+segment 0, before the per-call heap (13992 without BN254 or state; see
+`docs/host/README.md`, sections Wasm layout and Stateful contracts). It embeds a zero-trap Wasm
 MVP RFC 9591 `FROST(secp256k1, SHA-256)` verifier and exports `amend`
 (`() -> (i64, i64)`), `amend_buf` (the 2224-byte packet at 9272) and
 `amend$cost` (13406 IR steps, call depth 6). `amend` returns `(0, E)`
 for the new epoch E, `(1, c)` for a failed check c in 1 to 8, or `(2,
 13406)` when underfunded (`docs/host/README.md`, section Governance).
-A module that is not governed is byte-identical to its S4 module. The
-other exports of `docs/PLAN.md` section 5 come in later slices.
+A module that is not governed is byte-identical to its S4 module.
+
+A stateful module (S6 U5) declares `state State` and `def init : State`.
+Its contract entries have the shape `(env : Env) -> (s : State) ->
+Scalar... -> R`, where `R` is a scalar, `Entry Scalar` (a view) or
+`Entry (Prod State (List Out))` (a hook). It exports only these entries
+(and `amend` when governed). Its memory holds `env_buf` (104 bytes),
+`out_buf` (8448 bytes: `OUT_CAP = 16` records of 528 bytes), the
+persistent `State` slot with a commit serial, and one persistent table
+of `MAP_CAP = 64` entries for each `Map K V` field. A hook commits the
+new `State` and its `Out` records and returns `(0, N)` for N events, or
+refuses with `(1, 64)` (`MAP_FULL`) or `(1, 65)` (`OUT_FULL`) and writes
+nothing. A view and a refused or underfunded call leave persistent
+memory unchanged. `examples/erc3643.lang` exports the 8 entries of
+`docs/PLAN.md` section 5 (`docs/host/README.md`, section Stateful
+contracts).
 
 ## 8. Host and target
 
@@ -251,8 +273,10 @@ cost` bound checks, the `NAME$cost` ABI global checks, the
 `env.budget_left` underfunded rows, the `Entry A` status rows and the
 `--meter` bound check (0 cases over bound). S5 adds the `langc frost`
 rows, the governance chains, the governed reader rows, the Wasm
-verifier vectors and the `amend` rows (`docs/host/README.md`, section
-Gate).
+verifier vectors and the `amend` rows. S6 adds the standalone
+`bn254.wasm` vectors, the `crypto wasm` rows, the `map wasm` rows and
+the 104-step `examples/erc3643.lang` stateful scenario (28 gate lines;
+`docs/host/README.md`, section Gate).
 
 ## 9. Open items
 
@@ -287,12 +311,14 @@ plan has the USER answers verbatim.
 - O8. `U256` on Wasm. RULED 2026-11-23 (USER): four i64 limbs that the
   kit lowers (Q-S1-8 (a)). Slices S1 (eval) and S3 (lowering).
 - O9. The credential curve. RULED 2026-11-23 (USER): the BN254 G1 bLSAG
-  of restrict-lang, in C (Q-S1-9 (a)). Slice S6.
+  of restrict-lang, in C (Q-S1-9 (a)). Slice S6. DONE: eval in C (S2)
+  and zero-trap Wasm MVP code in `src/wasm_bn254.c` (S6).
 
 ## 10. Milestones
 
 The slices S1 to S9 of `docs/PLAN.md` section 7 are the milestones.
 
-Status 2026-12-03: the USER ruled O1 to O9. S1 to S4 are committed
-(f88141a). S5 (governance) is built and gated and waits for the USER
-commit. S6 is next.
+Status 2026-12-04: the USER ruled O1 to O9. S1 to S5 are committed
+(4180992). S6 (the credentials on Wasm, `Map K V`, persistent `State`
+and the ERC-3643 module) is built and gated and waits for the USER
+commit. S7 is next.

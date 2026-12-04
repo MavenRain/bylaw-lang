@@ -12,7 +12,10 @@
 #include <string.h>
 
 #include "bound.h"
+#include "front/blsag.h"
 #include "front/check.h"
+#include "wasm_bn254.h"
+#include "wasm_frost.h"
 
 #define IR_PRINT_DEPTH_MAX 4000u
 
@@ -46,12 +49,47 @@ struct Buf {
   size_t memo_cap; /* 0 or a power of two */
 };
 
+/* S6 U5 (D3, V2): compiled persistent State layout in linear memory. */
+typedef enum {
+  SFIELD_SCALAR, /* Nat or Flag: 8 B in state_slot */
+  SFIELD_WORD,   /* U256 or Addr: 32 B in state_slot */
+  SFIELD_MAP     /* Map K V: CONTRACT_MAP_TABLE_BYTES in map_tables */
+} StateFieldKind;
+
+typedef struct {
+  StateFieldKind kind;
+  uint64_t addr; /* linear-memory address of field in state_slot or map table */
+  uint32_t map_idx;
+} StateField;
+
+typedef struct {
+  int active;
+  uint32_t env_fam;
+  uint32_t env_ctor;
+  uint32_t state_fam;
+  uint32_t state_ctor;
+  uint32_t out_fam;
+  uint32_t init_def;
+  uint64_t state_base;       /* S = env_buf address */
+  uint64_t out_buf;          /* S + CONTRACT_ENV_BYTES */
+  uint64_t slot_base;        /* S + CONTRACT_ENV_BYTES + CONTRACT_OUT_BUF_BYTES */
+  uint64_t serial_addr;      /* slot_base + scalar/word bytes */
+  uint64_t tables_base;      /* serial_addr + 8 */
+  uint64_t state_bytes;      /* total static region bytes from S */
+  uint64_t state_data_bytes; /* state_slot + map_tables bytes */
+  StateField *fields;
+  uint32_t field_count;
+  uint32_t map_count;
+} StateLayout;
+
 typedef struct {
   Machine *m;
   uint32_t local_count;
   Operand *levels; /* the operand of each de Bruijn level */
   uint32_t level_count;
   uint32_t level_cap;
+  int uses_bn254;           /* S6 U3: set when an IR_STMT_CRYPTO is emitted */
+  const StateLayout *state; /* S6 U5: non-NULL & active for stateful programs */
 } Low;
 
 static int oom(Low *l) {
@@ -336,6 +374,24 @@ static int st_while(Low *l, Buf *b, const IrExpr *count, uint32_t local, const B
   return emit(l, b, s);
 }
 
+/* S6 U5 (DV5): store VAL at byte address ADDR + 8 * WORD. */
+static int st_store(Low *l, Buf *b, const IrExpr *addr, uint32_t word, const IrExpr *val) {
+  const IrExpr **fields;
+  IrStmt *s;
+  if (addr == NULL || val == NULL)
+    return 0;
+  fields = arena_alloc(l->m->arena, sizeof *fields);
+  s = stmt_new(l, IR_STMT_STORE);
+  if (fields == NULL || s == NULL)
+    return fields == NULL ? oom(l) : 0;
+  fields[0] = val;
+  s->expr = addr;
+  s->local = word;
+  s->fields = fields;
+  s->field_count = 1u;
+  return emit(l, b, s);
+}
+
 /* A new block [TAG, the word of each of the N operands]. */
 static int block_ops(Low *l, Buf *b, uint64_t tag, const Operand *ops, uint32_t n, Operand *out) {
   const IrExpr **fields = arena_alloc(l->m->arena, ((size_t)n + 1u) * sizeof *fields);
@@ -404,6 +460,8 @@ static const char *op_word(IrOp op) {
     return "mul_carry";
   case IR_OP_MUL_HIGH:
     return "mul_high";
+  case IR_OP_AND:
+    return "and";
   }
   return "?";
 }
@@ -510,6 +568,28 @@ static void stmt_print(const IrStmt *s, FILE *out, unsigned depth) {
     expr_print(s->expr, out, 0);
     fputs("\n", out);
     return;
+  case IR_STMT_CRYPTO: {
+    static const char *const CNAMES[] = {
+        "hash", "g1_of", "ec_add", "ec_mul", "zk_key", "zk_hp_at", "zk_sign_at", "zk_verify_at",
+    };
+    fprintf(out, "l%u := crypto %s(", (unsigned)s->local, CNAMES[s->crypto_op]);
+    for (i = 0; i < s->field_count; i++) {
+      fputs(i == 0 ? "" : ", ", out);
+      expr_print(s->fields[i], out, 0);
+    }
+    if (s->ring_bound != 0u)
+      fprintf(out, ") [ring=%u]\n", (unsigned)s->ring_bound);
+    else
+      fputs(")\n", out);
+    return;
+  }
+  case IR_STMT_STORE:
+    fputs("store(", out);
+    expr_print(s->expr, out, 0);
+    fprintf(out, ", %u) := ", (unsigned)s->local);
+    expr_print(s->fields[0], out, 0);
+    fputs("\n", out);
+    return;
   }
 }
 
@@ -558,6 +638,7 @@ static IrResultForm form_of(ResultForm form) {
   case RESULT_VALUE:
     return IR_RESULT_VALUE;
   case RESULT_ENTRY:
+  case RESULT_HOOK:
     return IR_RESULT_ENTRY;
   }
   return IR_RESULT_VALUE;
@@ -588,30 +669,15 @@ void ir_print(const IrProgram *prog, FILE *out) {
 }
 
 static int lower(Low *l, Buf *b, const Value *v, Operand *out);
+static int kmap_of(Low *l, Buf *b, const Value *v, Operand *out);
 
 static int closure(Low *l) {
   return diag_fail(l->m->diag, "REFUSE_RUNTIME_CLOSURE", l->m->def, "a function value must exist at run time (HOST-LIMIT)");
 }
 
-/* bylaw-lang S1 U1, S3 U6a, U6b: words lower to four i64 limbs (Q-S1-8); these operations lower in S6 (Q-S3-15). */
-static int word_refused(Low *l) {
-  return diag_fail(l->m->diag, "REFUSE_WORD", l->m->def, "a G1, hash, EC or zk operation has no Wasm lowering until S6 (HOST-LIMIT)");
-}
-
-/* bylaw-lang S1 U2: maps have no Wasm lowering yet (restrict-lang lowers them to EVM storage). */
-static int map_refused(Low *l) {
-  return diag_fail(l->m->diag, "REFUSE_MAP", l->m->def, "a Map value must exist at run time; maps have no Wasm lowering yet (HOST-LIMIT)");
-}
-
 /* bylaw-lang S1 U4a: a stuck elim has no Wasm lowering yet; either and option lower. */
 static int elim_refused(Low *l) {
   return diag_fail(l->m->diag, "REFUSE_ELIM", l->m->def, "an elim on a run-time value has no Wasm lowering yet; use either (HOST-LIMIT)");
-}
-
-/* bylaw-lang S2 U2, S4 U3b: an entry on an Entry value at run time has no
-   Wasm lowering; only the result of an entry can be an Entry value. */
-static int entry_refused(Low *l) {
-  return diag_fail(l->m->diag, "REFUSE_ENTRY", l->m->def, "an entry on an Entry value at run time has no Wasm lowering; only the result of an entry can be an Entry value (HOST-LIMIT)");
 }
 
 /* bylaw-lang S5 U4a (D7): an unapplied govParam has no Wasm lowering. */
@@ -777,11 +843,9 @@ static int lower_canon(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_U256_ADD_OK:
   case OP_U256_MUL:
   case OP_U256_MUL_OK:
-    return closure(l);
   case OP_G1_OF:
   case OP_G1_X:
   case OP_G1_Y:
-  case OP_G1_GEN:
   case OP_HASH:
   case OP_EC_ADD:
   case OP_EC_MUL:
@@ -789,11 +853,34 @@ static int lower_canon(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_ZK_HP_AT:
   case OP_ZK_SIGN_AT:
   case OP_ZK_VERIFY_AT:
-    return word_refused(l);
-  case OP_KMAP_OF:
   case OP_KMAP_GET:
   case OP_KMAP_SET:
-    return map_refused(l);
+    return closure(l);
+  case OP_G1_GEN: {
+    Operand gx;
+    Operand gy;
+    Operand ops[2];
+    const IrExpr **xf = arena_alloc(l->m->arena, 4u * sizeof *xf);
+    const IrExpr **yf = arena_alloc(l->m->arena, 4u * sizeof *yf);
+    IrStmt *sx = stmt_new(l, IR_STMT_ALLOC);
+    IrStmt *sy = stmt_new(l, IR_STMT_ALLOC);
+    if (xf == NULL || yf == NULL || sx == NULL || sy == NULL)
+      return (xf == NULL || yf == NULL) ? oom(l) : 0;
+    xf[0] = ex_const(l, 1); xf[1] = ex_const(l, 0); xf[2] = ex_const(l, 0); xf[3] = ex_const(l, 0);
+    yf[0] = ex_const(l, 2); yf[1] = ex_const(l, 0); yf[2] = ex_const(l, 0); yf[3] = ex_const(l, 0);
+    sx->local = local_new(l); sx->fields = xf; sx->field_count = 4u;
+    sy->local = local_new(l); sy->fields = yf; sy->field_count = 4u;
+    gx = operand(ex_local(l, sx->local));
+    gy = operand(ex_local(l, sy->local));
+    ops[0] = gx;
+    ops[1] = gy;
+    return xf[0] != NULL && xf[1] != NULL && xf[2] != NULL && xf[3] != NULL &&
+           yf[0] != NULL && yf[1] != NULL && yf[2] != NULL && yf[3] != NULL &&
+           gx.w != NULL && gy.w != NULL && emit(l, b, sx) && emit(l, b, sy) &&
+           block_ops(l, b, 0, ops, 2u, out);
+  }
+  case OP_KMAP_OF:
+    return kmap_of(l, b, v, out);
   case OP_GOV_EPOCH:
   case OP_GOV_RULESET:
   case OP_GOV_PARAM:
@@ -997,6 +1084,49 @@ static int word_op(Low *l, Buf *b, const Value *v, WordOp op, Operand *out) {
   return internal(l, "an unknown word operation");
 }
 
+/* S6 U3: generator G = (1, 2) as a 2-word G1 pair [0, ptr_x, ptr_y]. */
+static int g1_gen_op(Low *l, Buf *b, Operand *out) {
+  Operand ops[2];
+  return word_block(l, b, ex_const(l, 1), ex_const(l, 0), ex_const(l, 0), ex_const(l, 0), &ops[0]) &&
+         word_block(l, b, ex_const(l, 2), ex_const(l, 0), ex_const(l, 0), ex_const(l, 0), &ops[1]) &&
+         block_ops(l, b, 0, ops, 2u, out);
+}
+
+/* S6 U3: static ring length in 1..BLSAG_RING_MAX when V is a closed list
+   spine of valid ring size; else 0 (dynamic bound BLSAG_RING_MAX). */
+static uint32_t static_ring_len(const Value *v) {
+  uint32_t k = 0;
+  while (val_is(v, OP_CONS) && k <= BLSAG_RING_MAX) {
+    k++;
+    v = v->args[1];
+  }
+  return (val_is(v, OP_NIL) && k >= 1u && k <= BLSAG_RING_MAX) ? k : 0u;
+}
+
+/* S6 U3 (Q-S3-15 (a)): lower a crypto intrinsic to IR_STMT_CRYPTO. */
+static int crypto_op(Low *l, Buf *b, const Value *v, IrCryptoOp op, uint32_t argc,
+                     uint32_t ring_bound, Operand *out) {
+  const IrExpr **fields = arena_alloc(l->m->arena, (size_t)argc * sizeof *fields);
+  IrStmt *s = stmt_new(l, IR_STMT_CRYPTO);
+  uint32_t i;
+  if (fields == NULL || s == NULL)
+    return fields == NULL ? oom(l) : 0;
+  for (i = 0; i < argc; i++) {
+    Operand arg;
+    if (!lower(l, b, v->args[i], &arg))
+      return 0;
+    fields[i] = arg.w;
+  }
+  s->local = local_new(l);
+  s->crypto_op = op;
+  s->fields = fields;
+  s->field_count = argc;
+  s->ring_bound = ring_bound;
+  l->uses_bn254 = 1;
+  *out = operand(ex_local(l, s->local));
+  return out->w != NULL && emit(l, b, s);
+}
+
 /* A Nat operation. ADD and MUL wrap: the checker proved the fit (rule R1). */
 static int nat_bin(Low *l, Buf *b, const Value *v, IrOp op, Operand *out) {
   Operand x;
@@ -1073,6 +1203,336 @@ static int two_cases(Low *l, Buf *b, const Value *v, uint32_t none_fields, Opera
   fields[0] = none_fields;
   fields[1] = 1;
   return cases_of(l, b, v->args[2], v->args, fields, 2, out);
+}
+
+/* S6 U4 (D1): entry f r u e lowers via a 3-arm SWITCH on tag 0/1/2 (ok,
+   refused, underfunded), each arm taking field 0 (payload or code). */
+static int three_cases(Low *l, Buf *b, const Value *v, Operand *out) {
+  static const uint32_t fields[3] = {1u, 1u, 1u};
+  return cases_of(l, b, v->args[3], v->args, fields, 3u, out);
+}
+
+/* S6 U4 (D2..D7): Map K V lowering via uniform 9-word (72-byte) per-call
+   scratch overlay nodes: [next, k0..k3, v0..v3]. An empty map is 0; a live
+   node at byte address P has handle P + 1 so address 0 (heap_base == 0 in
+   non-governed modules) never collides with empty map 0. */
+static int kmap_ksort(Low *l, uint32_t inst, uint32_t *out) {
+  if (inst != KMAP_KEY_SCALAR && inst != KMAP_KEY_WORD)
+    return internal(l, "a map op without a key sort");
+  *out = inst;
+  return 1;
+}
+
+static int kmap_vsort(Low *l, const Value *vt, uint32_t *out) {
+  if (val_is(vt, OP_NAT) || val_is(vt, OP_FLAG)) {
+    *out = KMAP_KEY_SCALAR;
+    return 1;
+  }
+  if (val_is(vt, OP_U256) || val_is(vt, OP_ADDR)) {
+    *out = KMAP_KEY_WORD;
+    return 1;
+  }
+  return internal(l, "a map value type that is not a word type");
+}
+
+static int kmap_lit_limbs(Low *l, const Value *v, uint64_t limbs[4]) {
+  if (v->kind == VAL_NAT) {
+    limbs[0] = v->nat;
+    limbs[1] = 0;
+    limbs[2] = 0;
+    limbs[3] = 0;
+    return 1;
+  }
+  if (v->kind == VAL_WORD) {
+    limbs[0] = v->word->limb[0];
+    limbs[1] = v->word->limb[1];
+    limbs[2] = v->word->limb[2];
+    limbs[3] = v->word->limb[3];
+    return 1;
+  }
+  if (val_is(v, OP_FLAG_YES) || val_is(v, OP_FLAG_NO)) {
+    limbs[0] = val_is(v, OP_FLAG_YES) ? 1u : 0u;
+    limbs[1] = 0;
+    limbs[2] = 0;
+    limbs[3] = 0;
+    return 1;
+  }
+  return internal(l, "a map literal item that is not a literal");
+}
+
+static int kmap_alloc_node(Low *l, Buf *b, const IrExpr *next, const IrExpr *const *k,
+                           const IrExpr *const *val, Operand *out) {
+  const IrExpr **fields = arena_alloc(l->m->arena, 9u * sizeof *fields);
+  IrStmt *s = stmt_new(l, IR_STMT_ALLOC);
+  uint32_t ref;
+  uint32_t i;
+  if (fields == NULL || s == NULL)
+    return fields == NULL ? oom(l) : 0;
+  if (next == NULL)
+    return 0;
+  fields[0] = next;
+  for (i = 0; i < 4u; i++) {
+    if (k[i] == NULL || val[i] == NULL)
+      return 0;
+    fields[1u + i] = k[i];
+    fields[5u + i] = val[i];
+  }
+  s->local = local_new(l);
+  s->fields = fields;
+  s->field_count = 9u;
+  ref = local_new(l);
+  *out = operand(ex_local(l, ref));
+  return out->w != NULL && emit(l, b, s) &&
+         set(l, b, ref, ex_bin(l, IR_OP_ADD, ex_local(l, s->local), ex_const(l, 1)));
+}
+
+static int kmap_of(Low *l, Buf *b, const Value *v, Operand *out) {
+  Operand cur;
+  uint32_t i;
+  if (v->argc % 2u != 0u)
+    return internal(l, "a map literal with an odd item count");
+  if (!give(l, &cur, 0))
+    return 0;
+  for (i = v->argc; i >= 2u; i -= 2u) {
+    uint64_t kl[4];
+    uint64_t vl[4];
+    const IrExpr *ke[4];
+    const IrExpr *ve[4];
+    uint32_t j;
+    if (!kmap_lit_limbs(l, v->args[i - 2u], kl) || !kmap_lit_limbs(l, v->args[i - 1u], vl))
+      return 0;
+    for (j = 0; j < 4u; j++) {
+      ke[j] = ex_const(l, kl[j]);
+      ve[j] = ex_const(l, vl[j]);
+    }
+    if (!kmap_alloc_node(l, b, cur.w, ke, ve, &cur))
+      return 0;
+  }
+  *out = cur;
+  return 1;
+}
+
+static int kmap_widen(Low *l, Buf *b, uint32_t sort, Operand x, int save_limbs, const IrExpr *out[4]) {
+  uint32_t i;
+  if (sort == KMAP_KEY_SCALAR) {
+    out[0] = atom(l, b, x.w);
+    out[1] = ex_const(l, 0);
+    out[2] = ex_const(l, 0);
+    out[3] = ex_const(l, 0);
+  } else {
+    const IrExpr *p = atom(l, b, x.w);
+    for (i = 0; i < 4u; i++) {
+      const IrExpr *limb = ex_load(l, p, i);
+      out[i] = save_limbs ? atom(l, b, limb) : limb;
+    }
+  }
+  return out[0] != NULL && out[1] != NULL && out[2] != NULL && out[3] != NULL;
+}
+
+/* S6 U5: 1 when words 1..4 of the block at BASE_ADDR equal K[0..3]. */
+static const IrExpr *kmap_key_eq(Low *l, const IrExpr *base_addr, const IrExpr *const *k) {
+  const IrExpr *eq0 = ex_bin(l, IR_OP_EQ, ex_load(l, base_addr, 1u), k[0]);
+  const IrExpr *eq1 = ex_bin(l, IR_OP_EQ, ex_load(l, base_addr, 2u), k[1]);
+  const IrExpr *eq2 = ex_bin(l, IR_OP_EQ, ex_load(l, base_addr, 3u), k[2]);
+  const IrExpr *eq3 = ex_bin(l, IR_OP_EQ, ex_load(l, base_addr, 4u), k[3]);
+  const IrExpr *sum = ex_bin(l, IR_OP_ADD, ex_bin(l, IR_OP_ADD, eq0, eq1), ex_bin(l, IR_OP_ADD, eq2, eq3));
+  return ex_bin(l, IR_OP_EQ, sum, ex_const(l, 4));
+}
+
+/* S6 U5: 1 when all 4 limbs of V[0..3] are zero. */
+static const IrExpr *kmap_val_is_zero(Low *l, const IrExpr *const *v) {
+  const IrExpr *z0 = ex_bin(l, IR_OP_EQ, v[0], ex_const(l, 0));
+  const IrExpr *z1 = ex_bin(l, IR_OP_EQ, v[1], ex_const(l, 0));
+  const IrExpr *z2 = ex_bin(l, IR_OP_EQ, v[2], ex_const(l, 0));
+  const IrExpr *z3 = ex_bin(l, IR_OP_EQ, v[3], ex_const(l, 0));
+  const IrExpr *sum = ex_bin(l, IR_OP_ADD, ex_bin(l, IR_OP_ADD, z0, z1), ex_bin(l, IR_OP_ADD, z2, z3));
+  return ex_bin(l, IR_OP_EQ, sum, ex_const(l, 4));
+}
+
+static int kmap_zero_into(Low *l, Buf *b, uint32_t vsort, Slot res) {
+  Operand zero;
+  if (vsort == KMAP_KEY_SCALAR)
+    return set(l, b, res.w, ex_const(l, 0));
+  return word_block(l, b, ex_const(l, 0), ex_const(l, 0), ex_const(l, 0), ex_const(l, 0), &zero) &&
+         store(l, b, res, zero);
+}
+
+/* S6 U4 (D7), S6 U5 (D7, DV7): base-table probe on stateful programs; zero value on U4. */
+static int kmap_miss(Low *l, Buf *b, uint32_t vsort, const IrExpr *const *k,
+                     const IrExpr *root, Slot res) {
+  Buf probe_arm;
+  Buf zero_arm;
+  Buf loop_b;
+  Buf live_b;
+  Buf live_no;
+  Buf hit_b;
+  Buf miss_b;
+  Buf hit_set;
+  Buf hit_skip;
+  uint32_t tbase;
+  uint32_t idx;
+  uint32_t cont;
+  uint32_t ent;
+  uint32_t thit;
+  Operand wval;
+  if (l->state == NULL || !l->state->active || root == NULL)
+    return kmap_zero_into(l, b, vsort, res);
+  probe_arm = buf_under(b);
+  zero_arm = buf_under(b);
+  loop_b = buf_under(&probe_arm);
+  live_b = buf_under(&loop_b);
+  live_no = buf_under(&loop_b);
+  hit_set = buf_under(&live_b);
+  hit_skip = buf_under(&live_b);
+  hit_b = buf_under(&probe_arm);
+  miss_b = buf_under(&probe_arm);
+  tbase = local_new(l);
+  idx = local_new(l);
+  cont = local_new(l);
+  ent = local_new(l);
+  thit = local_new(l);
+  if (!set(l, &probe_arm, tbase, ex_bin(l, IR_OP_SUB, root, ex_const(l, 2))) ||
+      !set(l, &probe_arm, idx, ex_const(l, 0)) ||
+      !set(l, &probe_arm, cont, ex_const(l, 1)) ||
+      !set(l, &probe_arm, thit, ex_const(l, 0)))
+    return 0;
+  if (!set(l, &loop_b, ent,
+           ex_bin(l, IR_OP_ADD, ex_local(l, tbase),
+                  ex_bin(l, IR_OP_ADD, ex_const(l, 8),
+                         ex_bin(l, IR_OP_MUL, ex_local(l, idx), ex_const(l, CONTRACT_MAP_ENTRY_BYTES))))) ||
+      !set(l, &hit_set, thit, ex_local(l, ent)) ||
+      !set(l, &hit_set, cont, ex_const(l, 0)) ||
+      !st_if(l, &live_b, kmap_key_eq(l, ex_local(l, ent), k), &hit_set, &hit_skip) ||
+      !st_if(l, &loop_b, ex_load(l, ex_local(l, ent), 0u), &live_b, &live_no) ||
+      !set(l, &loop_b, idx, ex_bin(l, IR_OP_ADD, ex_local(l, idx), ex_const(l, 1))) ||
+      !st_while(l, &probe_arm, ex_const(l, CONTRACT_MAP_CAP), cont, &loop_b))
+    return 0;
+  if (vsort == KMAP_KEY_SCALAR) {
+    if (!set(l, &hit_b, res.w, ex_load(l, ex_local(l, thit), 5u)))
+      return 0;
+  } else {
+    /* DV7: copy into a fresh 32-byte scratch word_block so no live value or Out
+       event aliases mutable persistent map table storage across commit writes. */
+    if (!word_block(l, &hit_b,
+                    ex_load(l, ex_local(l, thit), 5u),
+                    ex_load(l, ex_local(l, thit), 6u),
+                    ex_load(l, ex_local(l, thit), 7u),
+                    ex_load(l, ex_local(l, thit), 8u), &wval) ||
+        !store(l, &hit_b, res, wval))
+      return 0;
+  }
+  if (!kmap_zero_into(l, &miss_b, vsort, res) ||
+      !st_if(l, &probe_arm, ex_local(l, thit), &hit_b, &miss_b) ||
+      !kmap_zero_into(l, &zero_arm, vsort, res))
+    return 0;
+  if (root->kind == IR_EXPR_CONST && (root->value & 7u) == 2u)
+    return splice(l, b, &probe_arm);
+  return st_if(l, b, ex_bin(l, IR_OP_EQ, ex_bin(l, IR_OP_AND, root, ex_const(l, 7)), ex_const(l, 2)),
+               &probe_arm, &zero_arm);
+}
+
+static int kmap_set(Low *l, Buf *b, const Value *v, Operand *out) {
+  uint32_t ksort;
+  uint32_t vsort;
+  Operand map;
+  Operand key;
+  Operand val;
+  const IrExpr *k[4];
+  const IrExpr *ve[4];
+  if (!kmap_ksort(l, v->inst, &ksort) || !kmap_vsort(l, v->args[0], &vsort))
+    return 0;
+  if (!lower(l, b, v->args[1], &map) || !lower(l, b, v->args[2], &key) ||
+      !lower(l, b, v->args[3], &val) ||
+      !kmap_widen(l, b, ksort, key, 0, k) ||
+      !kmap_widen(l, b, vsort, val, 0, ve))
+    return 0;
+  return kmap_alloc_node(l, b, map.w, k, ve, out);
+}
+
+static int kmap_get(Low *l, Buf *b, const Value *v, Operand *out) {
+  uint32_t ksort;
+  uint32_t vsort;
+  Operand map;
+  Operand key;
+  const IrExpr *k[4];
+  uint32_t cur;
+  uint32_t ptr;
+  uint32_t hit;
+  Slot res;
+  Buf body = buf_under(b);
+  Buf eq_yes = buf_under(&body);
+  Buf eq_no = buf_under(&body);
+  Buf found = buf_under(b);
+  Buf miss = buf_under(b);
+  const IrExpr *eq0;
+  const IrExpr *eq1;
+  const IrExpr *eq2;
+  const IrExpr *eq3;
+  const IrExpr *sum;
+  const IrExpr *match;
+  const IrExpr *found_val;
+  if (!kmap_ksort(l, v->inst, &ksort) || !kmap_vsort(l, v->args[0], &vsort))
+    return 0;
+  if (!lower(l, b, v->args[1], &map) || !lower(l, b, v->args[2], &key) ||
+      !kmap_widen(l, b, ksort, key, 1, k))
+    return 0;
+  if (l->state != NULL && l->state->active) {
+    uint32_t cont;
+    res = slot_new(l);
+    *out = slot_get(l, res);
+    if (out->w == NULL)
+      return 0;
+    if (map.w->kind == IR_EXPR_CONST && (map.w->value & 7u) == 2u)
+      return kmap_miss(l, b, vsort, k, map.w, res);
+    cur = local_new(l);
+    ptr = local_new(l);
+    hit = local_new(l);
+    cont = local_new(l);
+    if (!set(l, &body, ptr, ex_bin(l, IR_OP_SUB, ex_local(l, cur), ex_const(l, 1))) ||
+        !set(l, &eq_yes, hit, ex_local(l, cur)) ||
+        !set(l, &eq_yes, cur, ex_const(l, 0)) ||
+        !set(l, &eq_yes, cont, ex_const(l, 0)) ||
+        !set(l, &eq_no, cur, ex_load(l, ex_local(l, ptr), 0u)) ||
+        !set(l, &eq_no, cont, ex_bin(l, IR_OP_EQ, ex_bin(l, IR_OP_AND, ex_local(l, cur), ex_const(l, 7)), ex_const(l, 1))) ||
+        !st_if(l, &body, kmap_key_eq(l, ex_local(l, ptr), k), &eq_yes, &eq_no))
+      return 0;
+    found_val = vsort == KMAP_KEY_SCALAR
+        ? ex_load(l, ex_bin(l, IR_OP_SUB, ex_local(l, hit), ex_const(l, 1)), 5u)
+        : ex_bin(l, IR_OP_ADD, ex_local(l, hit), ex_const(l, 39));
+    if (!set(l, &found, res.w, found_val) ||
+        !kmap_miss(l, &miss, vsort, k, ex_local(l, cur), res))
+      return 0;
+    return set(l, b, cur, map.w) && set(l, b, hit, ex_const(l, 0)) &&
+           set(l, b, cont, ex_bin(l, IR_OP_EQ, ex_bin(l, IR_OP_AND, ex_local(l, cur), ex_const(l, 7)), ex_const(l, 1))) &&
+           st_while(l, b, ex_cells(l), cont, &body) &&
+           st_if(l, b, ex_local(l, hit), &found, &miss);
+  }
+  cur = local_new(l);
+  ptr = local_new(l);
+  hit = local_new(l);
+  res = slot_new(l);
+  *out = slot_get(l, res);
+  if (out->w == NULL)
+    return 0;
+  eq0 = ex_bin(l, IR_OP_EQ, ex_load(l, ex_local(l, ptr), 1u), k[0]);
+  eq1 = ex_bin(l, IR_OP_EQ, ex_load(l, ex_local(l, ptr), 2u), k[1]);
+  eq2 = ex_bin(l, IR_OP_EQ, ex_load(l, ex_local(l, ptr), 3u), k[2]);
+  eq3 = ex_bin(l, IR_OP_EQ, ex_load(l, ex_local(l, ptr), 4u), k[3]);
+  sum = ex_bin(l, IR_OP_ADD, ex_bin(l, IR_OP_ADD, eq0, eq1), ex_bin(l, IR_OP_ADD, eq2, eq3));
+  match = ex_bin(l, IR_OP_EQ, sum, ex_const(l, 4));
+  if (!set(l, &body, ptr, ex_bin(l, IR_OP_SUB, ex_local(l, cur), ex_const(l, 1))) ||
+      !set(l, &eq_yes, hit, ex_local(l, cur)) || !set(l, &eq_yes, cur, ex_const(l, 0)) ||
+      !set(l, &eq_no, cur, ex_load(l, ex_local(l, ptr), 0u)) ||
+      !st_if(l, &body, match, &eq_yes, &eq_no))
+    return 0;
+  found_val = vsort == KMAP_KEY_SCALAR
+      ? ex_load(l, ex_bin(l, IR_OP_SUB, ex_local(l, hit), ex_const(l, 1)), 5u)
+      : ex_bin(l, IR_OP_ADD, ex_local(l, hit), ex_const(l, 39));
+  if (!set(l, &found, res.w, found_val) || !kmap_miss(l, &miss, vsort, k, NULL, res))
+    return 0;
+  return set(l, b, cur, map.w) && set(l, b, hit, ex_const(l, 0)) &&
+         st_while(l, b, ex_cells(l), cur, &body) &&
+         st_if(l, b, ex_local(l, hit), &found, &miss);
 }
 
 /* A constructor without a recursive field. */
@@ -1505,7 +1965,7 @@ static int lower_stuck(Low *l, Buf *b, const Value *v, Operand *out) {
   case OP_ELIM:
     return elim_refused(l);
   case OP_ENTRY_ELIM:
-    return entry_refused(l);
+    return three_cases(l, b, v, out);
   case OP_MAP:
     return v->inst == CARRIER_LIST ? list_map(l, b, v, out) : carrier_map(l, b, v, out);
   case OP_BIND:
@@ -1565,22 +2025,34 @@ static int lower_stuck(Low *l, Buf *b, const Value *v, Operand *out) {
     return word_op(l, b, v, WORD_MUL, out);
   case OP_U256_MUL_OK:
     return word_op(l, b, v, WORD_MUL_OK, out);
-  case OP_G1_OF:
-  case OP_G1_X:
-  case OP_G1_Y:
   case OP_G1_GEN:
+    return g1_gen_op(l, b, out);
+  case OP_G1_X:
+    return field_of(l, b, v->args[0], 0, out);
+  case OP_G1_Y:
+    return field_of(l, b, v->args[0], 1, out);
+  case OP_G1_OF:
+    return crypto_op(l, b, v, IR_CRYPTO_G1_OF, 2u, 0u, out);
   case OP_HASH:
+    return crypto_op(l, b, v, IR_CRYPTO_HASH, 2u, 0u, out);
   case OP_EC_ADD:
+    return crypto_op(l, b, v, IR_CRYPTO_EC_ADD, 2u, 0u, out);
   case OP_EC_MUL:
+    return crypto_op(l, b, v, IR_CRYPTO_EC_MUL, 2u, 0u, out);
   case OP_ZK_KEY:
+    return crypto_op(l, b, v, IR_CRYPTO_ZK_KEY, 1u, 0u, out);
   case OP_ZK_HP_AT:
+    return crypto_op(l, b, v, IR_CRYPTO_ZK_HP_AT, 2u, 0u, out);
   case OP_ZK_SIGN_AT:
+    return crypto_op(l, b, v, IR_CRYPTO_ZK_SIGN_AT, 4u, static_ring_len(v->args[0]), out);
   case OP_ZK_VERIFY_AT:
-    return word_refused(l);
+    return crypto_op(l, b, v, IR_CRYPTO_ZK_VERIFY_AT, 4u, static_ring_len(v->args[0]), out);
   case OP_KMAP_OF:
+    return internal(l, "a stuck map literal");
   case OP_KMAP_GET:
+    return kmap_get(l, b, v, out);
   case OP_KMAP_SET:
-    return map_refused(l);
+    return kmap_set(l, b, v, out);
   case OP_GOV_EPOCH:
     return gov_word(l, GOV_W_EPOCH, out);
   case OP_GOV_RULESET:
@@ -1664,30 +2136,716 @@ static int cost_bound(Low *l, IrFunc *fn) {
 /* S4 U3b: the RETURN of an entry. An Entry result is a block of the status
    (word 0) and the value (word 1): RETURN takes the value as expr and the
    status as fields[0]. */
-static IrStmt *entry_return(Low *l, ResultForm form, const IrExpr *w) {
-  const IrExpr **status;
+static IrStmt *status_return(Low *l, const IrExpr *status_e, const IrExpr *val_e) {
+  const IrExpr **status = arena_alloc(l->m->arena, sizeof *status);
   IrStmt *s;
+  if (status == NULL) {
+    (void)oom(l);
+    return NULL;
+  }
+  status[0] = status_e;
+  s = status_e == NULL ? NULL : stmt_expr(l, IR_STMT_RETURN, val_e);
+  if (s != NULL) {
+    s->fields = status;
+    s->field_count = 1u;
+  }
+  return s;
+}
+
+static IrStmt *entry_return(Low *l, ResultForm form, const IrExpr *w) {
   switch (form) {
   case RESULT_VALUE:
     return stmt_expr(l, IR_STMT_RETURN, w);
   case RESULT_ENTRY:
-    status = arena_alloc(l->m->arena, sizeof *status);
-    if (status == NULL) {
-      (void)oom(l);
-      return NULL;
-    }
-    status[0] = ex_load(l, w, 0);
-    s = status[0] == NULL ? NULL : stmt_expr(l, IR_STMT_RETURN, ex_load(l, w, 1));
-    if (s != NULL) {
-      s->fields = status;
-      s->field_count = 1;
-    }
-    return s;
+  case RESULT_HOOK:
+    return status_return(l, ex_load(l, w, 0), ex_load(l, w, 1));
   }
   return NULL;
 }
 
-static int lower_entry(Machine *m, uint32_t index, const Entry *e, IrFunc *fn) {
+/* S6 U5 (D8, DV5): emit duplicate check from HEAD down to CUR against K[0..3].
+   Sets DUP to 1 if a newer node in the chain already wrote K, else 0. */
+static int hook_dup_check(Low *l, Buf *b, uint32_t head, uint32_t cur,
+                          uint32_t fuel_loc, const IrExpr *const *k, uint32_t dup) {
+  uint32_t scan = local_new(l);
+  uint32_t scont = local_new(l);
+  uint32_t sptr = local_new(l);
+  Buf loop_b = buf_under(b);
+  Buf yes_b = buf_under(&loop_b);
+  Buf no_b = buf_under(&loop_b);
+  if (!set(l, b, scan, ex_local(l, head)) ||
+      !set(l, b, dup, ex_const(l, 0)) ||
+      !set(l, b, scont, ex_bin(l, IR_OP_SUB, ex_const(l, 1), ex_bin(l, IR_OP_EQ, ex_local(l, scan), ex_local(l, cur)))) ||
+      !set(l, &loop_b, sptr, ex_bin(l, IR_OP_SUB, ex_local(l, scan), ex_const(l, 1))) ||
+      !set(l, &yes_b, dup, ex_const(l, 1)) ||
+      !set(l, &yes_b, scont, ex_const(l, 0)) ||
+      !set(l, &no_b, scan, ex_load(l, ex_local(l, sptr), 0u)) ||
+      !set(l, &no_b, scont, ex_bin(l, IR_OP_SUB, ex_const(l, 1), ex_bin(l, IR_OP_EQ, ex_local(l, scan), ex_local(l, cur)))) ||
+      !st_if(l, &loop_b, kmap_key_eq(l, ex_local(l, sptr), k), &yes_b, &no_b))
+    return 0;
+  return st_while(l, b, ex_local(l, fuel_loc), scont, &loop_b);
+}
+
+/* S6 U5 (D8): find tail handle of scratch chain starting at HEAD, writing TAIL. */
+static int hook_chain_tail(Low *l, Buf *b, uint32_t head, uint32_t fuel_loc, uint32_t tail) {
+  uint32_t cont = local_new(l);
+  Buf loop_b = buf_under(b);
+  if (!set(l, b, tail, ex_local(l, head)) ||
+      !set(l, b, cont, ex_bin(l, IR_OP_EQ, ex_bin(l, IR_OP_AND, ex_local(l, tail), ex_const(l, 7)), ex_const(l, 1))) ||
+      !set(l, &loop_b, tail, ex_load(l, ex_bin(l, IR_OP_SUB, ex_local(l, tail), ex_const(l, 1)), 0u)) ||
+      !set(l, &loop_b, cont, ex_bin(l, IR_OP_EQ, ex_bin(l, IR_OP_AND, ex_local(l, tail), ex_const(l, 7)), ex_const(l, 1))))
+    return 0;
+  return st_while(l, b, ex_local(l, fuel_loc), cont, &loop_b);
+}
+
+/* Append a copy of a map node to a private overlay, preserving lookup order. */
+static int hook_append_map_node(Low *l, Buf *b, uint32_t src, uint32_t head, uint32_t link) {
+  const IrExpr *keys[4];
+  const IrExpr *values[4];
+  Operand node;
+  Buf first = buf_under(b);
+  Buf next = buf_under(b);
+  uint32_t i;
+  for (i = 0; i < 4u; i++) {
+    keys[i] = ex_load(l, ex_local(l, src), 1u + i);
+    values[i] = ex_load(l, ex_local(l, src), 5u + i);
+  }
+  return kmap_alloc_node(l, b, ex_const(l, 0), keys, values, &node) &&
+         set(l, &first, head, node.w) &&
+         st_store(l, &next, ex_bin(l, IR_OP_SUB, ex_local(l, link), ex_const(l, 1)), 0u, node.w) &&
+         st_if(l, b, ex_local(l, link), &next, &first) &&
+         set(l, b, link, node.w);
+}
+
+/* Snapshot a foreign base table before any persistent table is written. */
+static int hook_snapshot_map(Low *l, Buf *b, uint32_t new_state, uint32_t fidx,
+                             uint64_t tbase, uint32_t fuel) {
+  uint32_t original = local_new(l);
+  uint32_t tail = local_new(l);
+  uint32_t head = local_new(l);
+  uint32_t link = local_new(l);
+  uint32_t cur = local_new(l);
+  uint32_t cont = local_new(l);
+  uint32_t src = local_new(l);
+  uint32_t idx = local_new(l);
+  Buf copy = buf_under(b);
+  Buf keep = buf_under(b);
+  Buf overlay = buf_under(&copy);
+  Buf table = buf_under(&copy);
+  Buf live = buf_under(&table);
+  Buf dead = buf_under(&table);
+  const IrExpr *foreign = ex_bin(l, IR_OP_AND,
+      ex_bin(l, IR_OP_EQ, ex_bin(l, IR_OP_AND, ex_local(l, tail), ex_const(l, 7)), ex_const(l, 2)),
+      ex_bin(l, IR_OP_SUB, ex_const(l, 1),
+             ex_bin(l, IR_OP_EQ, ex_local(l, tail), ex_const(l, tbase + 2u))));
+  const IrExpr *entry = ex_bin(l, IR_OP_ADD,
+      ex_bin(l, IR_OP_ADD, ex_local(l, tail), ex_const(l, 6u)),
+      ex_bin(l, IR_OP_MUL, ex_local(l, idx), ex_const(l, CONTRACT_MAP_ENTRY_BYTES)));
+  const IrExpr *is_overlay = ex_bin(l, IR_OP_EQ,
+      ex_bin(l, IR_OP_AND, ex_local(l, cur), ex_const(l, 7)), ex_const(l, 1));
+  return set(l, b, original, ex_load(l, ex_local(l, new_state), 1u + fidx)) &&
+         hook_chain_tail(l, b, original, fuel, tail) &&
+         set(l, &copy, head, ex_const(l, 0)) &&
+         set(l, &copy, link, ex_const(l, 0)) &&
+         set(l, &copy, cur, ex_local(l, original)) &&
+         set(l, &copy, cont, is_overlay) &&
+         set(l, &overlay, src, ex_bin(l, IR_OP_SUB, ex_local(l, cur), ex_const(l, 1))) &&
+         hook_append_map_node(l, &overlay, src, head, link) &&
+         set(l, &overlay, cur, ex_load(l, ex_local(l, src), 0u)) &&
+         set(l, &overlay, cont, is_overlay) &&
+         st_while(l, &copy, ex_local(l, fuel), cont, &overlay) &&
+         set(l, &copy, idx, ex_const(l, 0)) &&
+         set(l, &table, src, entry) &&
+         hook_append_map_node(l, &live, src, head, link) &&
+         st_if(l, &table, ex_load(l, ex_local(l, src), 0u), &live, &dead) &&
+         set(l, &table, idx, ex_bin(l, IR_OP_ADD, ex_local(l, idx), ex_const(l, 1))) &&
+         st_repeat(l, &copy, ex_const(l, CONTRACT_MAP_CAP), &table) &&
+         st_store(l, &copy, ex_local(l, new_state), 1u + fidx, ex_local(l, head)) &&
+         st_if(l, b, foreign, &copy, &keep);
+}
+
+/* S6 U5 (D8, DV5): precheck map field FIDX (persistent table at TBASE).
+   Refuses with (1, CONTRACT_REFUSE_MAP_FULL) without writing persistent memory. */
+static int hook_precheck_map(Low *l, Buf *b, uint32_t new_state, uint32_t fidx,
+                             uint64_t tbase_val, uint32_t fuel_loc) {
+  uint32_t head = local_new(l);
+  uint32_t tail = local_new(l);
+  Buf empty_b = buf_under(b);
+  Buf work_b = buf_under(b);
+  Buf delta_b = buf_under(&work_b);
+  Buf other_b = buf_under(&work_b);
+  Buf repl_b = buf_under(&other_b);
+  Buf bad_b = buf_under(&other_b);
+  /* Delta mode: chain ends at tbase + 2. */
+  uint32_t cur = local_new(l);
+  uint32_t cont = local_new(l);
+  uint32_t ptr = local_new(l);
+  uint32_t dup = local_new(l);
+  uint32_t add_n = local_new(l);
+  uint32_t del_n = local_new(l);
+  uint32_t in_tbl = local_new(l);
+  uint32_t idx = local_new(l);
+  uint32_t pcont = local_new(l);
+  uint32_t ent = local_new(l);
+  uint32_t kloc[4];
+  uint32_t vloc[4];
+  const IrExpr *kexpr[4];
+  const IrExpr *vexpr[4];
+  uint32_t j;
+  Buf dloop = buf_under(&delta_b);
+  Buf duniq = buf_under(&dloop);
+  Buf dskip = buf_under(&dloop);
+  Buf ploop = buf_under(&duniq);
+  Buf plive = buf_under(&ploop);
+  Buf pdead = buf_under(&ploop);
+  Buf phit = buf_under(&plive);
+  Buf pmiss = buf_under(&plive);
+  Buf dz_yes = buf_under(&duniq);
+  Buf dz_no = buf_under(&duniq);
+  Buf dz_del = buf_under(&dz_yes);
+  Buf dz_del_no = buf_under(&dz_yes);
+  Buf dz_add = buf_under(&dz_no);
+  Buf dz_add_no = buf_under(&dz_no);
+  Buf over_yes = buf_under(&delta_b);
+  Buf over_no = buf_under(&delta_b);
+  /* Replace-from-empty mode: chain ends at 0. */
+  uint32_t rcur = local_new(l);
+  uint32_t rcont = local_new(l);
+  uint32_t rptr = local_new(l);
+  uint32_t rdup = local_new(l);
+  uint32_t radd = local_new(l);
+  uint32_t rkloc[4];
+  uint32_t rvloc[4];
+  const IrExpr *rkexpr[4];
+  const IrExpr *rvexpr[4];
+  Buf rloop = buf_under(&repl_b);
+  Buf runiq = buf_under(&rloop);
+  Buf rskip = buf_under(&rloop);
+  Buf rz_yes = buf_under(&runiq);
+  Buf rz_no = buf_under(&runiq);
+  Buf rover_yes = buf_under(&repl_b);
+  Buf rover_no = buf_under(&repl_b);
+
+  if (!set(l, b, head, ex_load(l, ex_local(l, new_state), 1u + fidx)))
+    return 0;
+  if (!hook_chain_tail(l, &work_b, head, fuel_loc, tail))
+    return 0;
+
+  /* --- Delta mode --- */
+  for (j = 0; j < 4u; j++) {
+    kloc[j] = local_new(l);
+    vloc[j] = local_new(l);
+    kexpr[j] = ex_local(l, kloc[j]);
+    vexpr[j] = ex_local(l, vloc[j]);
+  }
+  if (!set(l, &delta_b, add_n, ex_const(l, 0)) ||
+      !set(l, &delta_b, del_n, ex_const(l, 0)) ||
+      !set(l, &delta_b, cur, ex_local(l, head)) ||
+      !set(l, &delta_b, cont, ex_bin(l, IR_OP_EQ, ex_bin(l, IR_OP_AND, ex_local(l, cur), ex_const(l, 7)), ex_const(l, 1))) ||
+      !set(l, &dloop, ptr, ex_bin(l, IR_OP_SUB, ex_local(l, cur), ex_const(l, 1))))
+    return 0;
+  for (j = 0; j < 4u; j++) {
+    if (!set(l, &dloop, kloc[j], ex_load(l, ex_local(l, ptr), 1u + j)) ||
+        !set(l, &dloop, vloc[j], ex_load(l, ex_local(l, ptr), 5u + j)))
+      return 0;
+  }
+  if (!hook_dup_check(l, &dloop, head, cur, fuel_loc, kexpr, dup))
+    return 0;
+  if (!set(l, &duniq, in_tbl, ex_const(l, 0)) ||
+      !set(l, &duniq, idx, ex_const(l, 0)) ||
+      !set(l, &duniq, pcont, ex_const(l, 1)) ||
+      !set(l, &ploop, ent,
+           ex_bin(l, IR_OP_ADD, ex_const(l, tbase_val + 8u),
+                  ex_bin(l, IR_OP_MUL, ex_local(l, idx), ex_const(l, CONTRACT_MAP_ENTRY_BYTES)))) ||
+      !set(l, &phit, in_tbl, ex_const(l, 1)) ||
+      !set(l, &phit, pcont, ex_const(l, 0)) ||
+      !st_if(l, &plive, kmap_key_eq(l, ex_local(l, ent), kexpr), &phit, &pmiss) ||
+      !st_if(l, &ploop, ex_load(l, ex_local(l, ent), 0u), &plive, &pdead) ||
+      !set(l, &ploop, idx, ex_bin(l, IR_OP_ADD, ex_local(l, idx), ex_const(l, 1))) ||
+      !st_while(l, &duniq, ex_const(l, CONTRACT_MAP_CAP), pcont, &ploop) ||
+      !set(l, &dz_del, del_n, ex_bin(l, IR_OP_ADD, ex_local(l, del_n), ex_const(l, 1))) ||
+      !st_if(l, &dz_yes, ex_local(l, in_tbl), &dz_del, &dz_del_no) ||
+      !set(l, &dz_add, add_n, ex_bin(l, IR_OP_ADD, ex_local(l, add_n), ex_const(l, 1))) ||
+      !st_if(l, &dz_no, ex_bin(l, IR_OP_EQ, ex_local(l, in_tbl), ex_const(l, 0)), &dz_add, &dz_add_no) ||
+      !st_if(l, &duniq, kmap_val_is_zero(l, vexpr), &dz_yes, &dz_no) ||
+      !st_if(l, &dloop, ex_bin(l, IR_OP_EQ, ex_local(l, dup), ex_const(l, 0)), &duniq, &dskip) ||
+      !set(l, &dloop, cur, ex_load(l, ex_local(l, ptr), 0u)) ||
+      !set(l, &dloop, cont, ex_bin(l, IR_OP_EQ, ex_bin(l, IR_OP_AND, ex_local(l, cur), ex_const(l, 7)), ex_const(l, 1))) ||
+      !st_while(l, &delta_b, ex_local(l, fuel_loc), cont, &dloop))
+    return 0;
+  if (!emit(l, &over_yes, status_return(l, ex_const(l, 1), ex_const(l, CONTRACT_REFUSE_MAP_FULL))) ||
+      !st_if(l, &delta_b,
+             ex_bin(l, IR_OP_LE, ex_const(l, CONTRACT_MAP_CAP + 1u),
+                    ex_bin(l, IR_OP_ADD,
+                           ex_bin(l, IR_OP_SUB, ex_load(l, ex_const(l, tbase_val), 0u), ex_local(l, del_n)),
+                           ex_local(l, add_n))),
+             &over_yes, &over_no))
+    return 0;
+
+  /* --- Replace-from-empty mode --- */
+  for (j = 0; j < 4u; j++) {
+    rkloc[j] = local_new(l);
+    rvloc[j] = local_new(l);
+    rkexpr[j] = ex_local(l, rkloc[j]);
+    rvexpr[j] = ex_local(l, rvloc[j]);
+  }
+  if (!set(l, &repl_b, radd, ex_const(l, 0)) ||
+      !set(l, &repl_b, rcur, ex_local(l, head)) ||
+      !set(l, &repl_b, rcont, ex_bin(l, IR_OP_EQ, ex_bin(l, IR_OP_AND, ex_local(l, rcur), ex_const(l, 7)), ex_const(l, 1))) ||
+      !set(l, &rloop, rptr, ex_bin(l, IR_OP_SUB, ex_local(l, rcur), ex_const(l, 1))))
+    return 0;
+  for (j = 0; j < 4u; j++) {
+    if (!set(l, &rloop, rkloc[j], ex_load(l, ex_local(l, rptr), 1u + j)) ||
+        !set(l, &rloop, rvloc[j], ex_load(l, ex_local(l, rptr), 5u + j)))
+      return 0;
+  }
+  if (!hook_dup_check(l, &rloop, head, rcur, fuel_loc, rkexpr, rdup) ||
+      !set(l, &rz_no, radd, ex_bin(l, IR_OP_ADD, ex_local(l, radd), ex_const(l, 1))) ||
+      !st_if(l, &runiq, kmap_val_is_zero(l, rvexpr), &rz_yes, &rz_no) ||
+      !st_if(l, &rloop, ex_bin(l, IR_OP_EQ, ex_local(l, rdup), ex_const(l, 0)), &runiq, &rskip) ||
+      !set(l, &rloop, rcur, ex_load(l, ex_local(l, rptr), 0u)) ||
+      !set(l, &rloop, rcont, ex_bin(l, IR_OP_EQ, ex_bin(l, IR_OP_AND, ex_local(l, rcur), ex_const(l, 7)), ex_const(l, 1))) ||
+      !st_while(l, &repl_b, ex_local(l, fuel_loc), rcont, &rloop) ||
+      !emit(l, &rover_yes, status_return(l, ex_const(l, 1), ex_const(l, CONTRACT_REFUSE_MAP_FULL))) ||
+      !st_if(l, &repl_b, ex_bin(l, IR_OP_LE, ex_const(l, CONTRACT_MAP_CAP + 1u), ex_local(l, radd)),
+             &rover_yes, &rover_no))
+    return 0;
+
+  if (!emit(l, &bad_b, status_return(l, ex_const(l, 1), ex_const(l, CONTRACT_REFUSE_MAP_FULL))) ||
+      !st_if(l, &other_b, ex_bin(l, IR_OP_EQ, ex_local(l, tail), ex_const(l, 0)), &repl_b, &bad_b) ||
+      !st_if(l, &work_b, ex_bin(l, IR_OP_EQ, ex_local(l, tail), ex_const(l, tbase_val + 2u)), &delta_b, &other_b))
+    return 0;
+
+  return st_if(l, b, ex_bin(l, IR_OP_EQ, ex_local(l, head), ex_const(l, tbase_val + 2u)),
+               &empty_b, &work_b);
+}
+
+/* S6 U5 (D8, DV5): write pass for map field FIDX (persistent table at TBASE).
+   Runs deletions (is_zero == 1) BEFORE upserts (is_zero == 0) so a 64/64 full
+   table that empties one key and inserts another in one hook always finds a
+   free slot. */
+static int hook_write_map(Low *l, Buf *b, uint32_t new_state, uint32_t fidx,
+                          uint64_t tbase_val, uint32_t fuel_loc) {
+  uint32_t head = local_new(l);
+  uint32_t tail = local_new(l);
+  Buf empty_b = buf_under(b);
+  Buf work_b = buf_under(b);
+  Buf clr_yes = buf_under(&work_b);
+  Buf clr_no = buf_under(&work_b);
+  Buf clr_loop = buf_under(&clr_yes);
+  uint32_t cidx = local_new(l);
+  /* Pass 1: deletions (is_zero == 1). */
+  uint32_t cur = local_new(l);
+  uint32_t cont = local_new(l);
+  uint32_t ptr = local_new(l);
+  uint32_t dup = local_new(l);
+  uint32_t idx = local_new(l);
+  uint32_t pcont = local_new(l);
+  uint32_t ent = local_new(l);
+  uint32_t kloc[4];
+  uint32_t vloc[4];
+  const IrExpr *kexpr[4];
+  const IrExpr *vexpr[4];
+  uint32_t j;
+  Buf dloop = buf_under(&work_b);
+  Buf duniq = buf_under(&dloop);
+  Buf dskip = buf_under(&dloop);
+  Buf dz_yes = buf_under(&duniq);
+  Buf dz_no = buf_under(&duniq);
+  Buf ploop = buf_under(&dz_yes);
+  Buf plive = buf_under(&ploop);
+  Buf pdead = buf_under(&ploop);
+  Buf phit = buf_under(&plive);
+  Buf pmiss = buf_under(&plive);
+  /* Pass 2: upserts (is_zero == 0). */
+  uint32_t ucur = local_new(l);
+  uint32_t ucont = local_new(l);
+  uint32_t uptr = local_new(l);
+  uint32_t udup = local_new(l);
+  uint32_t uidx = local_new(l);
+  uint32_t uent = local_new(l);
+  uint32_t found_ent = local_new(l);
+  uint32_t free_ent = local_new(l);
+  uint32_t ukloc[4];
+  uint32_t uvloc[4];
+  const IrExpr *ukexpr[4];
+  const IrExpr *uvexpr[4];
+  Buf uloop = buf_under(&work_b);
+  Buf uuniq = buf_under(&uloop);
+  Buf uskip = buf_under(&uloop);
+  Buf uz_yes = buf_under(&uuniq);
+  Buf uz_no = buf_under(&uuniq);
+  Buf sloop = buf_under(&uz_no);
+  Buf slive = buf_under(&sloop);
+  Buf sdead = buf_under(&sloop);
+  Buf smatch = buf_under(&slive);
+  Buf smiss = buf_under(&slive);
+  Buf sfree_set = buf_under(&sdead);
+  Buf sfree_no = buf_under(&sdead);
+  Buf upd_yes = buf_under(&uz_no);
+  Buf upd_no = buf_under(&uz_no);
+  Buf ins_yes = buf_under(&upd_no);
+  Buf ins_no = buf_under(&upd_no);
+
+  if (!set(l, b, head, ex_load(l, ex_local(l, new_state), 1u + fidx)))
+    return 0;
+  if (!hook_chain_tail(l, &work_b, head, fuel_loc, tail))
+    return 0;
+
+  /* If tail == 0 (replace-from-empty), clear live_count and all 64 slots first. */
+  if (!st_store(l, &clr_yes, ex_const(l, tbase_val), 0u, ex_const(l, 0)) ||
+      !set(l, &clr_yes, cidx, ex_const(l, 0)) ||
+      !st_store(l, &clr_loop,
+                ex_bin(l, IR_OP_ADD, ex_const(l, tbase_val + 8u),
+                       ex_bin(l, IR_OP_MUL, ex_local(l, cidx), ex_const(l, CONTRACT_MAP_ENTRY_BYTES))),
+                0u, ex_const(l, 0)) ||
+      !set(l, &clr_loop, cidx, ex_bin(l, IR_OP_ADD, ex_local(l, cidx), ex_const(l, 1))) ||
+      !st_repeat(l, &clr_yes, ex_const(l, CONTRACT_MAP_CAP), &clr_loop) ||
+      !st_if(l, &work_b, ex_bin(l, IR_OP_EQ, ex_local(l, tail), ex_const(l, 0)), &clr_yes, &clr_no))
+    return 0;
+
+  /* Pass 1: deletions. */
+  for (j = 0; j < 4u; j++) {
+    kloc[j] = local_new(l);
+    vloc[j] = local_new(l);
+    kexpr[j] = ex_local(l, kloc[j]);
+    vexpr[j] = ex_local(l, vloc[j]);
+  }
+  if (!set(l, &work_b, cur, ex_local(l, head)) ||
+      !set(l, &work_b, cont, ex_bin(l, IR_OP_EQ, ex_bin(l, IR_OP_AND, ex_local(l, cur), ex_const(l, 7)), ex_const(l, 1))) ||
+      !set(l, &dloop, ptr, ex_bin(l, IR_OP_SUB, ex_local(l, cur), ex_const(l, 1))))
+    return 0;
+  for (j = 0; j < 4u; j++) {
+    if (!set(l, &dloop, kloc[j], ex_load(l, ex_local(l, ptr), 1u + j)) ||
+        !set(l, &dloop, vloc[j], ex_load(l, ex_local(l, ptr), 5u + j)))
+      return 0;
+  }
+  if (!hook_dup_check(l, &dloop, head, cur, fuel_loc, kexpr, dup) ||
+      !set(l, &dz_yes, idx, ex_const(l, 0)) ||
+      !set(l, &dz_yes, pcont, ex_const(l, 1)) ||
+      !set(l, &ploop, ent,
+           ex_bin(l, IR_OP_ADD, ex_const(l, tbase_val + 8u),
+                  ex_bin(l, IR_OP_MUL, ex_local(l, idx), ex_const(l, CONTRACT_MAP_ENTRY_BYTES)))) ||
+      !st_store(l, &phit, ex_local(l, ent), 0u, ex_const(l, 0)) ||
+      !st_store(l, &phit, ex_const(l, tbase_val), 0u,
+                ex_bin(l, IR_OP_SUB, ex_load(l, ex_const(l, tbase_val), 0u), ex_const(l, 1))) ||
+      !set(l, &phit, pcont, ex_const(l, 0)) ||
+      !st_if(l, &plive, kmap_key_eq(l, ex_local(l, ent), kexpr), &phit, &pmiss) ||
+      !st_if(l, &ploop, ex_load(l, ex_local(l, ent), 0u), &plive, &pdead) ||
+      !set(l, &ploop, idx, ex_bin(l, IR_OP_ADD, ex_local(l, idx), ex_const(l, 1))) ||
+      !st_while(l, &dz_yes, ex_const(l, CONTRACT_MAP_CAP), pcont, &ploop) ||
+      !st_if(l, &duniq, kmap_val_is_zero(l, vexpr), &dz_yes, &dz_no) ||
+      !st_if(l, &dloop, ex_bin(l, IR_OP_EQ, ex_local(l, dup), ex_const(l, 0)), &duniq, &dskip) ||
+      !set(l, &dloop, cur, ex_load(l, ex_local(l, ptr), 0u)) ||
+      !set(l, &dloop, cont, ex_bin(l, IR_OP_EQ, ex_bin(l, IR_OP_AND, ex_local(l, cur), ex_const(l, 7)), ex_const(l, 1))) ||
+      !st_while(l, &work_b, ex_local(l, fuel_loc), cont, &dloop))
+    return 0;
+
+  /* Pass 2: upserts. */
+  for (j = 0; j < 4u; j++) {
+    ukloc[j] = local_new(l);
+    uvloc[j] = local_new(l);
+    ukexpr[j] = ex_local(l, ukloc[j]);
+    uvexpr[j] = ex_local(l, uvloc[j]);
+  }
+  if (!set(l, &work_b, ucur, ex_local(l, head)) ||
+      !set(l, &work_b, ucont, ex_bin(l, IR_OP_EQ, ex_bin(l, IR_OP_AND, ex_local(l, ucur), ex_const(l, 7)), ex_const(l, 1))) ||
+      !set(l, &uloop, uptr, ex_bin(l, IR_OP_SUB, ex_local(l, ucur), ex_const(l, 1))))
+    return 0;
+  for (j = 0; j < 4u; j++) {
+    if (!set(l, &uloop, ukloc[j], ex_load(l, ex_local(l, uptr), 1u + j)) ||
+        !set(l, &uloop, uvloc[j], ex_load(l, ex_local(l, uptr), 5u + j)))
+      return 0;
+  }
+  if (!hook_dup_check(l, &uloop, head, ucur, fuel_loc, ukexpr, udup) ||
+      !set(l, &uz_no, found_ent, ex_const(l, 0)) ||
+      !set(l, &uz_no, free_ent, ex_const(l, 0)) ||
+      !set(l, &uz_no, uidx, ex_const(l, 0)) ||
+      !set(l, &sloop, uent,
+           ex_bin(l, IR_OP_ADD, ex_const(l, tbase_val + 8u),
+                  ex_bin(l, IR_OP_MUL, ex_local(l, uidx), ex_const(l, CONTRACT_MAP_ENTRY_BYTES)))) ||
+      !set(l, &smatch, found_ent, ex_local(l, uent)) ||
+      !st_if(l, &slive, kmap_key_eq(l, ex_local(l, uent), ukexpr), &smatch, &smiss) ||
+      !set(l, &sfree_set, free_ent, ex_local(l, uent)) ||
+      !st_if(l, &sdead, ex_bin(l, IR_OP_EQ, ex_local(l, free_ent), ex_const(l, 0)), &sfree_set, &sfree_no) ||
+      !st_if(l, &sloop, ex_load(l, ex_local(l, uent), 0u), &slive, &sdead) ||
+      !set(l, &sloop, uidx, ex_bin(l, IR_OP_ADD, ex_local(l, uidx), ex_const(l, 1))) ||
+      !st_repeat(l, &uz_no, ex_const(l, CONTRACT_MAP_CAP), &sloop))
+    return 0;
+  for (j = 0; j < 4u; j++) {
+    if (!st_store(l, &upd_yes, ex_local(l, found_ent), 5u + j, uvexpr[j]))
+      return 0;
+  }
+  if (!st_store(l, &ins_yes, ex_local(l, free_ent), 0u, ex_const(l, 1)))
+    return 0;
+  for (j = 0; j < 4u; j++) {
+    if (!st_store(l, &ins_yes, ex_local(l, free_ent), 1u + j, ukexpr[j]) ||
+        !st_store(l, &ins_yes, ex_local(l, free_ent), 5u + j, uvexpr[j]))
+      return 0;
+  }
+  if (!st_store(l, &ins_yes, ex_const(l, tbase_val), 0u,
+                ex_bin(l, IR_OP_ADD, ex_load(l, ex_const(l, tbase_val), 0u), ex_const(l, 1))) ||
+      !st_if(l, &upd_no, ex_local(l, free_ent), &ins_yes, &ins_no) ||
+      !st_if(l, &uz_no, ex_local(l, found_ent), &upd_yes, &upd_no) ||
+      !st_if(l, &uuniq, kmap_val_is_zero(l, uvexpr), &uz_yes, &uz_no) ||
+      !st_if(l, &uloop, ex_bin(l, IR_OP_EQ, ex_local(l, udup), ex_const(l, 0)), &uuniq, &uskip) ||
+      !set(l, &uloop, ucur, ex_load(l, ex_local(l, uptr), 0u)) ||
+      !set(l, &uloop, ucont, ex_bin(l, IR_OP_EQ, ex_bin(l, IR_OP_AND, ex_local(l, ucur), ex_const(l, 7)), ex_const(l, 1))) ||
+      !st_while(l, &work_b, ex_local(l, fuel_loc), ucont, &uloop))
+    return 0;
+
+  return st_if(l, b, ex_bin(l, IR_OP_EQ, ex_local(l, head), ex_const(l, tbase_val + 2u)),
+               &empty_b, &work_b);
+}
+
+/* S6 U5 (D8, V3, DV8): serialize one Out value EV into record DST in out_buf. */
+static int hook_write_out_event(Low *l, Buf *b, uint32_t ev, uint32_t dst) {
+  const StateLayout *st = l->state;
+  const FamilyInfo *out_fam = &l->m->families[st->out_fam];
+  uint32_t ccount = out_fam->ctor_count;
+  IrBlock *arms = arena_alloc(l->m->arena, ((size_t)ccount + 1u) * sizeof *arms);
+  uint32_t tag = local_new(l);
+  uint32_t c;
+  if (arms == NULL)
+    return oom(l);
+  if (!set(l, b, tag, ex_load(l, ex_local(l, ev), 0u)) ||
+      !st_store(l, b, ex_local(l, dst), 0u, ex_local(l, tag)))
+    return 0;
+  for (c = 0; c < ccount; c++) {
+    const CtorInfo *ci = &l->m->ctors[out_fam->first_ctor + c];
+    Buf arm = buf_under(b);
+    if (!ci->is_event && strcmp(ci->name, "emit") == 0 && ci->field_count == 2u) {
+      uint32_t ef = local_new(l);
+      uint32_t efc = local_new(l);
+      uint32_t efi = local_new(l);
+      uint32_t eword = local_new(l);
+      uint32_t fdst = local_new(l);
+      Buf eloop = buf_under(&arm);
+      uint32_t k;
+      if (!st_store(l, &arm, ex_local(l, dst), 2u, ex_load(l, ex_local(l, ev), 1u)) ||
+          !st_store(l, &arm, ex_local(l, dst), 3u, ex_const(l, 0)) ||
+          !st_store(l, &arm, ex_local(l, dst), 4u, ex_const(l, 0)) ||
+          !st_store(l, &arm, ex_local(l, dst), 5u, ex_const(l, 0)) ||
+          !set(l, &arm, ef, ex_load(l, ex_local(l, ev), 2u)) ||
+          !set(l, &arm, efi, ex_const(l, 0)) ||
+          !set(l, &arm, efc, ex_load(l, ex_local(l, ef), 0u)) ||
+          !set(l, &eloop, eword, ex_load(l, ex_local(l, ef), 1u)) ||
+          !set(l, &eloop, fdst,
+               ex_bin(l, IR_OP_ADD, ex_local(l, dst),
+                      ex_bin(l, IR_OP_ADD, ex_const(l, 48u),
+                             ex_bin(l, IR_OP_MUL, ex_local(l, efi), ex_const(l, 32u)))))
+          )
+        return 0;
+      for (k = 0; k < 4u; k++) {
+        if (!st_store(l, &eloop, ex_local(l, fdst), k, ex_load(l, ex_local(l, eword), k)))
+          return 0;
+      }
+      if (!set(l, &eloop, efi, ex_bin(l, IR_OP_ADD, ex_local(l, efi), ex_const(l, 1))) ||
+          !set(l, &eloop, ef, ex_load(l, ex_local(l, ef), 2u)) ||
+          !set(l, &eloop, efc, ex_load(l, ex_local(l, ef), 0u)) ||
+          !st_while(l, &arm, ex_const(l, CONTRACT_OUT_MAX_FIELDS - 1u), efc, &eloop) ||
+          !st_store(l, &arm, ex_local(l, dst), 1u, ex_bin(l, IR_OP_ADD, ex_const(l, 1), ex_local(l, efi))))
+        return 0;
+    } else {
+      uint32_t f;
+      if (!st_store(l, &arm, ex_local(l, dst), 1u, ex_const(l, ci->field_count)))
+        return 0;
+      for (f = 0; f < ci->field_count && f < CONTRACT_OUT_MAX_FIELDS; f++) {
+        const Value *ft = eval_core(l->m, NULL, ci->fields[f].type);
+        uint32_t wbase = 2u + 4u * f;
+        if (!got(l, ft))
+          return 0;
+        if (val_is(ft, OP_NAT) || val_is(ft, OP_FLAG)) {
+          if (!st_store(l, &arm, ex_local(l, dst), wbase, ex_load(l, ex_local(l, ev), 1u + f)) ||
+              !st_store(l, &arm, ex_local(l, dst), wbase + 1u, ex_const(l, 0)) ||
+              !st_store(l, &arm, ex_local(l, dst), wbase + 2u, ex_const(l, 0)) ||
+              !st_store(l, &arm, ex_local(l, dst), wbase + 3u, ex_const(l, 0)))
+            return 0;
+        } else {
+          uint32_t fp = local_new(l);
+          uint32_t k;
+          if (!set(l, &arm, fp, ex_load(l, ex_local(l, ev), 1u + f)))
+            return 0;
+          for (k = 0; k < 4u; k++) {
+            if (!st_store(l, &arm, ex_local(l, dst), wbase + k, ex_load(l, ex_local(l, fp), k)))
+              return 0;
+          }
+        }
+      }
+    }
+    arms[c] = block_of(&arm);
+  }
+  return st_switch(l, b, ex_local(l, tag), arms, ccount);
+}
+
+/* S6 U5 (D8, V3..V5): atomic pre-checked commit + out_buf serialization for hooks.
+   Always ends with a top-level IR_STMT_RETURN so Wasm validation stays polymorphic. */
+static int hook_commit_return(Low *l, Buf *b, const IrExpr *entry_w) {
+  const StateLayout *st = l->state;
+  const IrExpr *ew = atom(l, b, entry_w);
+  uint32_t tag = local_new(l);
+  uint32_t pay = local_new(l);
+  uint32_t fuel_loc = local_new(l);
+  uint32_t new_state = local_new(l);
+  uint32_t outs_head = local_new(l);
+  uint32_t oc = local_new(l);
+  uint32_t on = local_new(l);
+  uint32_t ocont = local_new(l);
+  uint32_t oidx = local_new(l);
+  uint32_t ev = local_new(l);
+  uint32_t dst = local_new(l);
+  Buf non_ok = buf_under(b);
+  Buf ok_cont = buf_under(b);
+  Buf ocheck_loop = buf_under(b);
+  Buf oover_yes = buf_under(b);
+  Buf oover_no = buf_under(b);
+  Buf owrite_loop = buf_under(b);
+  uint32_t i;
+  uint32_t k;
+
+  if (ew == NULL ||
+      !set(l, b, tag, ex_load(l, ew, 0u)) ||
+      !set(l, b, pay, ex_load(l, ew, 1u)) ||
+      !emit(l, &non_ok, status_return(l, ex_local(l, tag), ex_local(l, pay))) ||
+      !st_if(l, b, ex_local(l, tag), &non_ok, &ok_cont))
+    return 0;
+
+  /* Hoist cells fuel once at loops == 0 (DV5). */
+  if (!set(l, b, fuel_loc, ex_cells(l)) ||
+      !set(l, b, new_state, ex_load(l, ex_local(l, pay), 1u)) ||
+      !set(l, b, outs_head, ex_load(l, ex_local(l, pay), 2u)))
+    return 0;
+
+  /* Precheck A: List Out length <= CONTRACT_OUT_CAP (16), else (1, 65). */
+  if (!set(l, b, oc, ex_local(l, outs_head)) ||
+      !set(l, b, on, ex_const(l, 0)) ||
+      !set(l, b, ocont, ex_load(l, ex_local(l, oc), 0u)) ||
+      !set(l, &ocheck_loop, on, ex_bin(l, IR_OP_ADD, ex_local(l, on), ex_const(l, 1))) ||
+      !set(l, &ocheck_loop, oc, ex_load(l, ex_local(l, oc), 2u)) ||
+      !set(l, &ocheck_loop, ocont, ex_load(l, ex_local(l, oc), 0u)) ||
+      !st_while(l, b, ex_const(l, CONTRACT_OUT_CAP + 1u), ocont, &ocheck_loop) ||
+      !emit(l, &oover_yes, status_return(l, ex_const(l, 1), ex_const(l, CONTRACT_REFUSE_OUT_FULL))) ||
+      !st_if(l, b, ex_bin(l, IR_OP_LE, ex_const(l, CONTRACT_OUT_CAP + 1u), ex_local(l, on)),
+             &oover_yes, &oover_no))
+    return 0;
+
+  if (st->map_count > 1u) {
+    for (i = 0; i < st->field_count; i++) {
+      if (st->fields[i].kind == SFIELD_MAP &&
+          !hook_snapshot_map(l, b, new_state, i, st->fields[i].addr, fuel_loc))
+        return 0;
+    }
+    /* A normalized chain adds at most one table to its original overlay. */
+    if (!set(l, b, fuel_loc, ex_bin(l, IR_OP_ADD, ex_local(l, fuel_loc),
+                                  ex_const(l, CONTRACT_MAP_CAP))))
+      return 0;
+  }
+
+  /* Precheck B: every map field stays within MAP_CAP = 64, else (1, 64). */
+  for (i = 0; i < st->field_count; i++) {
+    if (st->fields[i].kind == SFIELD_MAP &&
+        !hook_precheck_map(l, b, new_state, i, st->fields[i].addr, fuel_loc))
+      return 0;
+  }
+
+  /* Write pass A: commit all map fields (deletes before upserts). */
+  for (i = 0; i < st->field_count; i++) {
+    if (st->fields[i].kind == SFIELD_MAP &&
+        !hook_write_map(l, b, new_state, i, st->fields[i].addr, fuel_loc))
+      return 0;
+  }
+
+  /* Write pass B: commit scalar/word fields to state_slot + increment serial. */
+  for (i = 0; i < st->field_count; i++) {
+    if (st->fields[i].kind == SFIELD_SCALAR) {
+      if (!st_store(l, b, ex_const(l, st->fields[i].addr), 0u,
+                    ex_load(l, ex_local(l, new_state), 1u + i)))
+        return 0;
+    } else if (st->fields[i].kind == SFIELD_WORD) {
+      uint32_t wp = local_new(l);
+      if (!set(l, b, wp, ex_load(l, ex_local(l, new_state), 1u + i)))
+        return 0;
+      for (k = 0; k < 4u; k++) {
+        if (!st_store(l, b, ex_const(l, st->fields[i].addr), k, ex_load(l, ex_local(l, wp), k)))
+          return 0;
+      }
+    }
+  }
+  if (!st_store(l, b, ex_const(l, st->serial_addr), 0u,
+                ex_bin(l, IR_OP_ADD, ex_load(l, ex_const(l, st->serial_addr), 0u), ex_const(l, 1))))
+    return 0;
+
+  /* Serialize List Out to out_buf and return (0, event_count). */
+  if (!set(l, b, oc, ex_local(l, outs_head)) ||
+      !set(l, b, oidx, ex_const(l, 0)) ||
+      !set(l, b, ocont, ex_load(l, ex_local(l, oc), 0u)) ||
+      !set(l, &owrite_loop, ev, ex_load(l, ex_local(l, oc), 1u)) ||
+      !set(l, &owrite_loop, dst,
+           ex_bin(l, IR_OP_ADD, ex_const(l, st->out_buf),
+                  ex_bin(l, IR_OP_MUL, ex_local(l, oidx), ex_const(l, CONTRACT_OUT_REC_BYTES)))) ||
+      !hook_write_out_event(l, &owrite_loop, ev, dst) ||
+      !set(l, &owrite_loop, oidx, ex_bin(l, IR_OP_ADD, ex_local(l, oidx), ex_const(l, 1))) ||
+      !set(l, &owrite_loop, oc, ex_load(l, ex_local(l, oc), 2u)) ||
+      !set(l, &owrite_loop, ocont, ex_load(l, ex_local(l, oc), 0u)) ||
+      !st_while(l, b, ex_const(l, CONTRACT_OUT_CAP), ocont, &owrite_loop))
+    return 0;
+
+  return emit(l, b, status_return(l, ex_const(l, 0), ex_local(l, oidx)));
+}
+
+/* S6 U5 (D5, V1, V2, DV7): synthesize Env and State ctor values from linear memory. */
+static const Value *contract_apply_env_state(Low *l, Buf *b, const Value *v) {
+  const StateLayout *st = l->state;
+  const Value **env_args = arena_alloc(l->m->arena, 4u * sizeof *env_args);
+  const Value **st_args = arena_alloc(l->m->arena, ((size_t)st->field_count + 1u) * sizeof *st_args);
+  const Value *env_val;
+  const Value *st_val;
+  uint32_t loc_now;
+  uint32_t i;
+  if (env_args == NULL || st_args == NULL) {
+    (void)oom(l);
+    return NULL;
+  }
+  loc_now = local_new(l);
+  if (!set(l, b, loc_now, ex_load(l, ex_const(l, st->state_base), 0u)))
+    return NULL;
+  env_args[0] = fresh(l, operand(ex_local(l, loc_now)));
+  env_args[1] = fresh(l, operand(ex_const(l, st->state_base + 8u)));
+  env_args[2] = fresh(l, operand(ex_const(l, st->state_base + 40u)));
+  env_args[3] = fresh(l, operand(ex_const(l, st->state_base + 72u)));
+  if (env_args[0] == NULL || env_args[1] == NULL || env_args[2] == NULL || env_args[3] == NULL)
+    return NULL;
+  env_val = val_op(l->m, VAL_OP, OP_CTOR, st->env_ctor, 0u, env_args, 4u);
+  if (env_val == NULL)
+    return NULL;
+  for (i = 0; i < st->field_count; i++) {
+    if (st->fields[i].kind == SFIELD_SCALAR) {
+      uint32_t sloc = local_new(l);
+      if (!set(l, b, sloc, ex_load(l, ex_const(l, st->fields[i].addr), 0u)))
+        return NULL;
+      st_args[i] = fresh(l, operand(ex_local(l, sloc)));
+    } else if (st->fields[i].kind == SFIELD_WORD) {
+      Operand wop;
+      const IrExpr *base = ex_const(l, st->fields[i].addr);
+      if (!word_block(l, b, ex_load(l, base, 0u), ex_load(l, base, 1u),
+                      ex_load(l, base, 2u), ex_load(l, base, 3u), &wop))
+        return NULL;
+      st_args[i] = fresh(l, wop);
+    } else {
+      st_args[i] = fresh(l, operand(ex_const(l, st->fields[i].addr + 2u)));
+    }
+    if (st_args[i] == NULL)
+      return NULL;
+  }
+  st_val = val_op(l->m, VAL_OP, OP_CTOR, st->state_ctor, 0u, st_args, st->field_count);
+  if (st_val == NULL)
+    return NULL;
+  v = apply_value(l->m, v, env_val);
+  return v == NULL ? NULL : apply_value(l->m, v, st_val);
+}
+
+static int lower_entry(Machine *m, uint32_t index, const Entry *e, const StateLayout *st,
+                       IrFunc *fn, int *uses_bn254) {
   Low l;
   Buf body = buf_under(NULL);
   IrScalar *params = arena_alloc(m->arena, ((size_t)e->param_count + 1u) * sizeof *params);
@@ -1698,18 +2856,27 @@ static int lower_entry(Machine *m, uint32_t index, const Entry *e, IrFunc *fn) {
   memset(&l, 0, sizeof l);
   l.m = m;
   l.local_count = e->param_count;
+  l.state = st;
   m->def = m->defs[index].name;
   m->fuel = EVAL_FUEL_STEPS;
   if (params == NULL)
     return oom(&l);
   v = def_value(m, index);
+  if (e->contract != CONTRACT_NONE && v != NULL)
+    v = contract_apply_env_state(&l, &body, v);
   for (k = 0; k < e->param_count && v != NULL; k++) {
     params[k] = scalar_of(e->param_kind[k]);
     x = fresh(&l, operand(ex_local(&l, k)));
     v = x == NULL ? NULL : apply_value(m, v, x);
   }
-  if (!got(&l, v) || !lower(&l, &body, v, &r) || !emit(&l, &body, entry_return(&l, e->result_form, r.w)))
+  if (!got(&l, v) || !lower(&l, &body, v, &r))
     return 0;
+  if (e->result_form == RESULT_HOOK) {
+    if (!hook_commit_return(&l, &body, r.w))
+      return 0;
+  } else if (!emit(&l, &body, entry_return(&l, e->result_form, r.w))) {
+    return 0;
+  }
   fn->name = m->defs[index].name;
   fn->params = params;
   fn->param_count = e->param_count;
@@ -1717,6 +2884,9 @@ static int lower_entry(Machine *m, uint32_t index, const Entry *e, IrFunc *fn) {
   fn->form = form_of(e->result_form);
   fn->local_count = l.local_count;
   fn->body = block_of(&body);
+  fn->depth = ir_call_depth(fn);
+  if (l.uses_bn254)
+    *uses_bn254 = 1;
   return heap_bound(&l, fn) && cost_bound(&l, fn);
 }
 
@@ -1752,26 +2922,241 @@ static int gov_slot(Machine *m, IrProgram *prog) {
   return 1;
 }
 
-int lower_program(Machine *m, IrProgram *prog) {
-  IrFunc *funcs = arena_alloc(m->arena, ((size_t)m->def_count + 1u) * sizeof *funcs);
+/* S6 U5 (V6): predict BN254 usage from Core AST to compute exact state_base. */
+static int core_mentions_bn254(const Core *c, unsigned depth) {
+  uint32_t i;
+  if (c == NULL || depth > EVAL_DEPTH_LIMIT)
+    return 0;
+  switch (c->kind) {
+  case CORE_OP:
+    if (c->op == OP_HASH || c->op == OP_G1_OF || c->op == OP_EC_ADD || c->op == OP_EC_MUL ||
+        c->op == OP_ZK_KEY || c->op == OP_ZK_HP_AT || c->op == OP_ZK_SIGN_AT || c->op == OP_ZK_VERIFY_AT)
+      return 1;
+    for (i = 0; i < c->argc; i++)
+      if (core_mentions_bn254(c->args[i], depth + 1u))
+        return 1;
+    return 0;
+  case CORE_LAM:
+    return core_mentions_bn254(c->b, depth + 1u);
+  case CORE_PI:
+  case CORE_SIGMA:
+  case CORE_APP:
+    return core_mentions_bn254(c->a, depth + 1u) || core_mentions_bn254(c->b, depth + 1u);
+  case CORE_VAR:
+  case CORE_GLOBAL:
+  case CORE_NAT:
+  case CORE_WORD:
+  case CORE_UNIV:
+    return 0;
+  }
+  return 0;
+}
+
+static int program_mentions_bn254(const Machine *m) {
+  uint32_t i;
+  for (i = 0; i < m->def_count; i++) {
+    if (m->defs[i].origin == ORIGIN_PROGRAM && core_mentions_bn254(m->defs[i].body, 0u))
+      return 1;
+  }
+  return 0;
+}
+
+static uint64_t state_base_for(int gov, int bn) {
+  uint64_t b = 0;
+  if (gov && bn) b = (uint64_t)WF_AM_HEAP + (uint64_t)WB_MEM_BYTES;
+  else if (gov) b = (uint64_t)WF_AM_HEAP;
+  else if (bn) b = (uint64_t)WF_MEM_BYTES + (uint64_t)WB_MEM_BYTES;
+  return (b + 7u) & ~(uint64_t)7u;
+}
+
+static uint32_t find_family_by_name(const Machine *m, const char *name) {
+  uint32_t i;
+  for (i = 0; i < m->family_count; i++) {
+    if (strcmp(m->families[i].name, name) == 0)
+      return i;
+  }
+  return UINT32_MAX;
+}
+
+/* S6 U5 (D1, D3, V2, V9): detect stateful program, lay out linear memory at S,
+   and serialize `def init : State` into prog->state_data. */
+static int state_layout_init(Machine *m, uint64_t sbase, StateLayout *st, IrProgram *prog) {
+  uint32_t env_fam = find_family_by_name(m, "Env");
+  uint32_t st_fam = find_family_by_name(m, "State");
+  uint32_t out_fam = find_family_by_name(m, "Out");
+  uint32_t init_def = UINT32_MAX;
+  const CtorInfo *ci;
+  const Value *iv;
+  unsigned char *data;
+  uint64_t off;
+  uint32_t i;
+  uint32_t m_idx = 0;
+  memset(st, 0, sizeof *st);
+  if (st_fam == UINT32_MAX || env_fam == UINT32_MAX || out_fam == UINT32_MAX)
+    return 1;
+  if (m->families[st_fam].param_count != 0u || m->families[st_fam].ctor_count != 1u)
+    return 1;
+  for (i = 0; i < m->def_count; i++) {
+    const Value *dt = m->defs[i].type;
+    if (m->defs[i].origin == ORIGIN_PROGRAM && strcmp(m->defs[i].name, "init") == 0 &&
+        dt != NULL && dt->kind == VAL_OP && dt->op == OP_FAMILY && dt->argc == 0u && dt->inst == st_fam) {
+      init_def = i;
+      break;
+    }
+  }
+  if (init_def == UINT32_MAX)
+    return 1;
+  ci = &m->ctors[m->families[st_fam].first_ctor];
+  st->active = 1;
+  st->env_fam = env_fam;
+  st->env_ctor = m->families[env_fam].first_ctor;
+  st->state_fam = st_fam;
+  st->state_ctor = m->families[st_fam].first_ctor;
+  st->out_fam = out_fam;
+  st->init_def = init_def;
+  st->state_base = sbase;
+  st->out_buf = sbase + CONTRACT_ENV_BYTES;
+  st->slot_base = st->out_buf + CONTRACT_OUT_BUF_BYTES;
+  st->field_count = ci->field_count;
+  st->fields = arena_alloc(m->arena, ((size_t)ci->field_count + 1u) * sizeof *st->fields);
+  if (st->fields == NULL)
+    return diag_fail(m->diag, "OOM", "init", "out of memory");
+  m->def = "init";
+  m->fuel = EVAL_FUEL_STEPS;
+  off = 0;
+  for (i = 0; i < ci->field_count; i++) {
+    const Value *ft = eval_core(m, NULL, ci->fields[i].type);
+    if (ft == NULL)
+      return 0;
+    if (val_is(ft, OP_NAT) || val_is(ft, OP_FLAG)) {
+      st->fields[i].kind = SFIELD_SCALAR;
+      st->fields[i].addr = st->slot_base + off;
+      off += 8u;
+    } else if (val_is(ft, OP_U256) || val_is(ft, OP_ADDR)) {
+      st->fields[i].kind = SFIELD_WORD;
+      st->fields[i].addr = st->slot_base + off;
+      off += 32u;
+    } else if (val_is(ft, OP_KMAP)) {
+      st->fields[i].kind = SFIELD_MAP;
+      st->fields[i].map_idx = m_idx++;
+    } else {
+      return diag_fail(m->diag, "REFUSE_LOWER", "init",
+                       "persistent state field %s must have type Nat, Flag, U256, Addr or Map K V",
+                       ci->fields[i].name);
+    }
+  }
+  st->serial_addr = st->slot_base + off;
+  st->tables_base = st->serial_addr + 8u;
+  st->map_count = m_idx;
+  for (i = 0; i < ci->field_count; i++) {
+    if (st->fields[i].kind == SFIELD_MAP)
+      st->fields[i].addr = st->tables_base + (uint64_t)st->fields[i].map_idx * CONTRACT_MAP_TABLE_BYTES;
+  }
+  st->state_data_bytes = (st->tables_base - st->slot_base) + (uint64_t)st->map_count * CONTRACT_MAP_TABLE_BYTES;
+  st->state_bytes = CONTRACT_ENV_BYTES + CONTRACT_OUT_BUF_BYTES + st->state_data_bytes;
+  data = arena_alloc(m->arena, (size_t)st->state_data_bytes);
+  if (data == NULL)
+    return diag_fail(m->diag, "OOM", "init", "out of memory");
+  memset(data, 0, (size_t)st->state_data_bytes);
+  iv = def_value(m, init_def);
+  if (iv == NULL)
+    return 0;
+  if (iv->kind != VAL_OP || iv->op != OP_CTOR || iv->inst != st->state_ctor || iv->argc != ci->field_count)
+    return diag_fail(m->diag, "REFUSE_LOWER", "init", "state init must evaluate to a closed State value");
+  for (i = 0; i < ci->field_count; i++) {
+    const Value *av = iv->args[i];
+    size_t rel = (size_t)(st->fields[i].addr - st->slot_base);
+    if (st->fields[i].kind == SFIELD_SCALAR) {
+      uint64_t w;
+      if (av->kind == VAL_NAT) w = av->nat;
+      else if (val_is(av, OP_FLAG_YES)) w = 1u;
+      else if (val_is(av, OP_FLAG_NO)) w = 0u;
+      else return diag_fail(m->diag, "REFUSE_LOWER", "init", "state init field %s must be a closed scalar", ci->fields[i].name);
+      put_le64(data + rel, w);
+    } else if (st->fields[i].kind == SFIELD_WORD) {
+      uint32_t k;
+      if (av->kind != VAL_WORD)
+        return diag_fail(m->diag, "REFUSE_LOWER", "init", "state init field %s must be a closed word", ci->fields[i].name);
+      for (k = 0; k < 4u; k++)
+        put_le64(data + rel + 8u * (size_t)k, av->word->limb[k]);
+    } else {
+      uint32_t e;
+      uint32_t count;
+      if (!val_is(av, OP_KMAP_OF) || (av->argc % 2u) != 0u)
+        return diag_fail(m->diag, "REFUSE_LOWER", "init", "state init map %s must be a closed map", ci->fields[i].name);
+      count = av->argc / 2u;
+      if (count > CONTRACT_MAP_CAP)
+        return diag_fail(m->diag, "REFUSE_LOWER", "init", "state init map %s has %u entries, max is %u",
+                         ci->fields[i].name, (unsigned)count, (unsigned)CONTRACT_MAP_CAP);
+      put_le64(data + rel, count);
+      for (e = 0; e < count; e++) {
+        Low tmp_l;
+        uint64_t kl[4];
+        uint64_t vl[4];
+        size_t erel = rel + 8u + (size_t)e * CONTRACT_MAP_ENTRY_BYTES;
+        uint32_t k;
+        memset(&tmp_l, 0, sizeof tmp_l);
+        tmp_l.m = m;
+        if (!kmap_lit_limbs(&tmp_l, av->args[2u * e], kl) ||
+            !kmap_lit_limbs(&tmp_l, av->args[2u * e + 1u], vl))
+          return 0;
+        put_le64(data + erel, 1u);
+        for (k = 0; k < 4u; k++) {
+          put_le64(data + erel + 8u * (size_t)(1u + k), kl[k]);
+          put_le64(data + erel + 8u * (size_t)(5u + k), vl[k]);
+        }
+      }
+    }
+  }
+  prog->stateful = 1;
+  prog->state_base = st->state_base;
+  prog->state_bytes = st->state_bytes;
+  prog->state_data = data;
+  prog->state_data_base = st->slot_base;
+  prog->state_data_bytes = st->state_data_bytes;
+  return 1;
+}
+
+static int lower_entries_pass(Machine *m, IrProgram *prog, IrFunc *funcs,
+                              const StateLayout *st, size_t *out_count) {
   Entry e;
   size_t n = 0;
   uint32_t i;
   int entry;
+  prog->uses_bn254 = 0;
+  for (i = 0; i < m->def_count; i++) {
+    m->fuel = EVAL_FUEL_STEPS;
+    entry = m->defs[i].origin == ORIGIN_PROGRAM && entry_of(m, m->defs[i].type, &e) &&
+            (st->active ? e.contract != CONTRACT_NONE : e.contract == CONTRACT_NONE);
+    if (entry && !lower_entry(m, i, &e, st->active ? st : NULL, &funcs[n], &prog->uses_bn254))
+      return 0;
+    n += entry ? 1u : 0u;
+  }
+  *out_count = n;
+  return 1;
+}
+
+int lower_program(Machine *m, IrProgram *prog) {
+  IrFunc *funcs = arena_alloc(m->arena, ((size_t)m->def_count + 1u) * sizeof *funcs);
+  StateLayout st;
+  size_t n = 0;
+  int guess_bn;
+  memset(prog, 0, sizeof *prog);
   prog->funcs = funcs;
-  prog->func_count = 0;
-  prog->data = NULL;
-  prog->heap_base = 0;
   if (funcs == NULL)
     return diag_fail(m->diag, "OOM", m->def, "out of memory");
   if (m->gov.governed && !gov_slot(m, prog))
     return 0;
-  for (i = 0; i < m->def_count; i++) {
-    m->fuel = EVAL_FUEL_STEPS;
-    entry = m->defs[i].origin == ORIGIN_PROGRAM && entry_of(m, m->defs[i].type, &e);
-    if (entry && !lower_entry(m, i, &e, &funcs[n]))
+  guess_bn = program_mentions_bn254(m);
+  if (!state_layout_init(m, state_base_for(m->gov.governed, guess_bn), &st, prog))
+    return 0;
+  if (!lower_entries_pass(m, prog, funcs, &st, &n))
+    return 0;
+  if (st.active && prog->uses_bn254 != guess_bn) {
+    if (!state_layout_init(m, state_base_for(m->gov.governed, prog->uses_bn254), &st, prog))
       return 0;
-    n += entry ? 1u : 0u;
+    if (!lower_entries_pass(m, prog, funcs, &st, &n))
+      return 0;
   }
   prog->func_count = n;
   return 1;

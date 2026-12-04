@@ -1172,17 +1172,19 @@ static const Core *kmap_access(Call *k, int set) {
   const Core *map = t != NULL ? check(c, k->args[0], t) : infer(c, k->args[0], &t);
   const Core *key;
   const Core *args[4];
+  uint32_t ksort;
   if (map == NULL)
     return NULL;
   if (!val_is(t, OP_KMAP))
     return nul(FAIL(c, "TYPE_MISMATCH", "%s needs a Map K V, found %s", k->b->name, show(c, t)));
   key = check(c, k->args[1], t->args[0]);
+  ksort = val_is(t->args[0], OP_U256) || val_is(t->args[0], OP_ADDR) ? KMAP_KEY_WORD : KMAP_KEY_SCALAR;
   args[0] = op3(c, t->args[1]->op, 0, 0, NULL, NULL, NULL);
   args[1] = map;
   args[2] = key;
   args[3] = set && key != NULL ? check(c, k->args[2], t->args[1]) : NULL;
   k->type = set ? t : t->args[1];
-  return core_op(c, k->b->op, 0, 0, args, set ? 4u : 3u);
+  return core_op(c, k->b->op, ksort, 0, args, set ? 4u : 3u);
 }
 
 /* S5 U3b: a governance reader needs a constitution. resolve_head and rule_gov
@@ -2189,9 +2191,76 @@ static int kind_is_word(EntryKind kind) {
   return 0;
 }
 
+/* S6 U5 (Q-S6-4 (a), D2, V8): 1 when T is the 0-parameter family NAME. */
+static int val_is_family(const Machine *m, const Value *t, const char *name) {
+  return t != NULL && t->kind == VAL_OP && t->op == OP_FAMILY && t->argc == 0u &&
+         t->inst < m->family_count && strcmp(m->families[t->inst].name, name) == 0;
+}
+
+/* S6 U5 (D1): 1 when M declares `state State` and program `def init : State`. */
+static int program_stateful(const Machine *m) {
+  uint32_t i;
+  int has_state = 0;
+  for (i = 0; i < m->family_count; i++) {
+    if (strcmp(m->families[i].name, "State") == 0 &&
+        m->families[i].param_count == 0u && m->families[i].ctor_count == 1u) {
+      has_state = 1;
+      break;
+    }
+  }
+  if (!has_state)
+    return 0;
+  for (i = 0; i < m->def_count; i++) {
+    if (m->defs[i].origin == ORIGIN_PROGRAM && strcmp(m->defs[i].name, "init") == 0 &&
+        val_is_family(m, m->defs[i].type, "State"))
+      return 1;
+  }
+  return 0;
+}
+
+/* S6 U5 (D2): 1 when T is `Prod State (List Out)`. */
+static int is_hook_payload(const Machine *m, const Value *t) {
+  return t != NULL && val_is(t, OP_PROD) && t->argc == 2u &&
+         val_is_family(m, t->args[0], "State") &&
+         val_is(t->args[1], OP_LIST) && t->args[1]->argc == 1u &&
+         val_is_family(m, t->args[1]->args[0], "Out");
+}
+
 int entry_of(Machine *m, const Value *type, Entry *out) {
   const Value *t = type;
   memset(out, 0, sizeof *out);
+  if (program_stateful(m) && t != NULL && t->kind == VAL_PI && val_is_family(m, t->dom, "Env")) {
+    t = closure_apply(m, t, val_var(m, 0u));
+    if (t == NULL || t->kind != VAL_PI || !val_is_family(m, t->dom, "State"))
+      return 0;
+    t = closure_apply(m, t, val_var(m, 1u));
+    while (t != NULL && t->kind == VAL_PI && out->param_count < ENTRY_PARAMS_MAX) {
+      if (!entry_kind(t->dom, &out->param_kind[out->param_count]))
+        return 0;
+      t = closure_apply(m, t, val_var(m, 2u + out->param_count));
+      out->param_count++;
+    }
+    if (t != NULL && val_is(t, OP_ENTRY) && t->argc == 1u) {
+      if (is_hook_payload(m, t->args[0])) {
+        out->contract = CONTRACT_HOOK;
+        out->result_form = RESULT_HOOK;
+        out->result_kind = ENTRY_NAT;
+        return 1;
+      }
+      if (entry_kind(t->args[0], &out->result_kind)) {
+        out->contract = CONTRACT_VIEW;
+        out->result_form = RESULT_ENTRY;
+        return 1;
+      }
+      return 0;
+    }
+    if (entry_kind(t, &out->result_kind)) {
+      out->contract = CONTRACT_VIEW;
+      out->result_form = RESULT_VALUE;
+      return 1;
+    }
+    return 0;
+  }
   while (t != NULL && t->kind == VAL_PI && out->param_count < ENTRY_PARAMS_MAX) {
     if (!entry_kind(t->dom, &out->param_kind[out->param_count]))
       return 0;
@@ -2320,7 +2389,7 @@ int eval_command(Machine *m, const char *name, char *const *args, int arg_count,
     diag_fail(m->diag, "EVAL_ENTRY", name, "no definition has this name");
     return 1;
   }
-  int is_entry = entry_of(m, m->defs[d].type, &entry);
+  int is_entry = entry_of(m, m->defs[d].type, &entry) && entry.contract == CONTRACT_NONE;
   /* Type checking leaves governance reads symbolic. Recompute cached definitions for eval. */
   if (m->gov.governed && !m->gov_snapshot) {
     for (i = 0; i < m->def_count; i++)

@@ -19,5 +19,6 @@ typedef enum {
 
 IrHeapBound ir_heap_bound(const IrFunc *fn, uint64_t limit, uint64_t *bytes, const char **why);
 IrHeapBound ir_cost_bound(const IrFunc *fn, uint64_t limit, uint64_t *steps, const char **why);
+uint32_t ir_call_depth(const IrFunc *fn);
 
 #endif

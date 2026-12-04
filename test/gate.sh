@@ -241,11 +241,11 @@ status=0
 build/langc check test/ir/entry.lang > /dev/null || status=$?
 [ "$status" -eq 0 ] || { echo "FAIL entry.lang: check exit $status"; fail=$((fail + 1)); }
 status=0
-first=$(build/langc ir test/ir/entry.lang 2>&1 > /dev/null) || status=$?
-case "$status:$first" in
-  "1:langc: REFUSE_ENTRY: "*) ;;
-  *) echo "FAIL entry.lang: want exit 1 and REFUSE_ENTRY, got exit $status: $first"; fail=$((fail + 1)) ;;
-esac
+build/langc ir test/ir/entry.lang > "$tmp/entry-ir.txt" 2> "$tmp/entry-ir.err" || status=$?
+if [ "$status" -ne 0 ] || [ -s "$tmp/entry-ir.err" ]; then
+  echo "FAIL entry.lang: ir exit $status: $(head -n 1 "$tmp/entry-ir.err")"
+  fail=$((fail + 1))
+fi
 # S3 U4 (T-4) and S4 U5 (Q-S4-3 (a)): an entry with no constant heap or steps
 # bound, or a list walk in a loop above IR_UNROLL_CAP, refuses. Each row is
 # `FILE:REASON`. The file checks. `langc ir` and `langc build` refuse with
@@ -285,6 +285,7 @@ mismatches=0
 scans=0
 : >"$tmp/scan.txt"
 for f in examples/*.lang test/ir/spine.lang test/ir/lazy.lang test/ir/proof-trap.lang test/ir/words.lang; do
+  awk '/^state / { f=1 } END { exit !f }' "$f" && continue
   w="$tmp/$(basename "$f" .lang).wasm"
   wasms=$((wasms + 1))
   if ! build/langc build "$f" -o "$w" 2>"$tmp/w.err" || ! wasm-validate "$w" 2>>"$tmp/w.err" ||
@@ -478,6 +479,7 @@ fi
 cg_mods=0
 cg_entries=0
 for f in examples/*.lang test/ir/spine.lang test/ir/lazy.lang test/ir/proof-trap.lang test/ir/words.lang test/ir/decode.lang; do
+  awk '/^state / { f=1 } END { exit !f }' "$f" && continue
   w="$tmp/$(basename "$f" .lang).wasm"
   build/langc cost "$f" | awk '{ sub(/^steps=/, "", $2); print $1, $2 }' >"$tmp/cwant.txt" 2>"$tmp/w.err" ||
     { echo "FAIL cost globals $f: langc cost: $(head -n 1 "$tmp/w.err")"; fail=$((fail + 1)); continue; }
@@ -531,6 +533,7 @@ mkdir -p "$mt"
 metered=0
 over=0
 for f in examples/*.lang test/ir/spine.lang test/ir/lazy.lang test/ir/proof-trap.lang test/ir/words.lang; do
+  awk '/^state / { f=1 } END { exit !f }' "$f" && continue
   p="$mt/plain.wasm"
   m="$mt/meter.wasm"
   if ! build/langc build "$f" -o "$p" 2>"$mt/m.err" || ! build/langc build "$f" -o "$m" --meter 2>>"$mt/m.err" ||
@@ -889,6 +892,32 @@ else
 fi
 rm -rf "$fw"
 
+# S6 U1/U2 (D5, D6): zero-trap Wasm MVP Keccak-256, BN254 G1, and bLSAG core.
+bw=$(mktemp -d "${TMPDIR:-/tmp}/langc-bn254wasm.XXXXXX")
+if ! build/fronttool --bn254-wasm "$bw" 2>"$bw/err"; then
+  echo "FAIL bn254 wasm emit: $(head -n 1 "$bw/err")"
+  fail=$((fail + 1))
+elif ! wasm-validate "$bw/bn254.wasm" 2>"$bw/err" || ! wasm-objdump -x "$bw/bn254.wasm" >/dev/null 2>>"$bw/err"; then
+  echo "FAIL bn254 wasm validate: $(head -n 1 "$bw/err")"
+  fail=$((fail + 1))
+else
+  mem=$(gate_mem_same "$bw/bn254.wasm")
+  [ "$mem" = "same" ] || { echo "FAIL bn254 wasm memory: want min == max, got $mem"; fail=$((fail + 1)); }
+  status=0
+  build/langc scan "$bw/bn254.wasm" >"$bw/scan.out" 2>"$bw/err" || status=$?
+  [ "$status" -eq 0 ] || { echo "FAIL bn254 wasm scan: exit $status: $(head -n 1 "$bw/err")$(head -n 1 "$bw/scan.out")"; fail=$((fail + 1)); }
+  if ! node test/run-wasm.mjs --bn254 "$bw/bn254.wasm" "$bw/bn254-vectors.txt" >"$bw/out" 2>"$bw/err"; then
+    echo "FAIL bn254 wasm run: $(head -n 1 "$bw/err")$(head -n 1 "$bw/out")"
+    fail=$((fail + 1))
+  else
+    got=$(cat "$bw/out")
+    want="bn254 wasm: 81 vectors checked, 23 refusals, 0 mismatches"
+    [ "$got" = "$want" ] || { echo "FAIL bn254 wasm line: want '$want', got '$got'"; fail=$((fail + 1)); }
+    echo "$got"
+  fi
+fi
+rm -rf "$bw"
+
 # S5 U4c (D12): Wasm amend export and live self-amendment (plain + meter).
 aw=$(mktemp -d "${TMPDIR:-/tmp}/langc-amend.XXXXXX")
 if ! build/langc build test/gov/ok-genesis.lang -o "$aw/plain.wasm" 2>"$aw/err" ||
@@ -920,6 +949,352 @@ else
   fi
 fi
 rm -rf "$aw"
+
+# S6 U3 (Q-S3-15 (a), Q-S6-3 (a), Q-S6-5 (a)): Wasm lowering of all 11
+# crypto ops, weighted fe_mul + keccak_perm cost ticks, exact call depth D,
+# underfunded checks, --meter, unified gov+bn254 module, and unapplied closure.
+cw=$(mktemp -d "${TMPDIR:-/tmp}/langc-cryptowasm.XXXXXX")
+cw_mods=0
+cw_cases=0
+cw_bad=0
+cw_over=0
+for f in test/ir/crypto.lang test/ir/zk-wasm.lang test/restrict/hash.lang test/restrict/bn254.lang test/restrict/zk.lang; do
+  cw_mods=$((cw_mods + 1))
+  p="$cw/plain.wasm"
+  m="$cw/meter.wasm"
+  if ! build/langc check "$f" >/dev/null 2>"$cw/w.err" ||
+    ! build/langc build "$f" -o "$p" 2>>"$cw/w.err" ||
+    ! build/langc build "$f" -o "$m" --meter 2>>"$cw/w.err" ||
+    ! wasm-validate "$p" 2>>"$cw/w.err" || ! wasm-validate "$m" 2>>"$cw/w.err" ||
+    ! wasm-objdump -x "$p" >/dev/null 2>>"$cw/w.err"; then
+    echo "FAIL crypto wasm $f: $(head -n 1 "$cw/w.err")"
+    fail=$((fail + 1))
+    continue
+  fi
+  mem=$(gate_mem_same "$p")
+  [ "$mem" = "same" ] || { echo "FAIL crypto wasm $f: memory min != max: $mem"; fail=$((fail + 1)); }
+  memm=$(gate_mem_same "$m")
+  [ "$memm" = "same" ] || { echo "FAIL crypto wasm meter $f: memory min != max: $memm"; fail=$((fail + 1)); }
+  status=0
+  build/langc scan "$p" >"$cw/scanp.out" 2>"$cw/w.err" || status=$?
+  [ "$status" -eq 0 ] || { echo "FAIL crypto scan plain $f: exit $status: $(head -n 1 "$cw/w.err")$(head -n 1 "$cw/scanp.out")"; fail=$((fail + 1)); }
+  status=0
+  build/langc scan "$m" >"$cw/scanm.out" 2>"$cw/w.err" || status=$?
+  [ "$status" -eq 0 ] || { echo "FAIL crypto scan meter $f: exit $status: $(head -n 1 "$cw/w.err")$(head -n 1 "$cw/scanm.out")"; fail=$((fail + 1)); }
+  build/langc ir "$f" | awk -f test/grid.awk >"$cw/cases.txt"
+  : >"$cw/want.txt"
+  while read -r call; do
+    status=0
+    name=${call%% *}
+    want=$(build/langc eval "$f" ${name%@*} ${call#"$name"} 2>/dev/null) || status=$?
+    [ "$status" -eq 0 ] || want="eval-exit-$status"
+    echo "$want" >>"$cw/want.txt"
+  done <"$cw/cases.txt"
+  if ! node test/run-wasm.mjs "$p" - <"$cw/cases.txt" >"$cw/plain.txt" 2>"$cw/w.err"; then
+    echo "FAIL crypto node $f: $(head -n 1 "$cw/w.err")"
+    fail=$((fail + 1))
+    continue
+  fi
+  cw_cases=$((cw_cases + $(rg -c '.' "$cw/cases.txt" || echo 0)))
+  paste -d '|' "$cw/cases.txt" "$cw/want.txt" "$cw/plain.txt" | awk -F '|' '$2 != $3' >"$cw/bad.txt"
+  bad=$(rg -c '.' "$cw/bad.txt" || echo 0)
+  cw_bad=$((cw_bad + bad))
+  [ "$bad" -eq 0 ] || { echo "FAIL crypto differential $f: $bad mismatches, first $(head -n 1 "$cw/bad.txt")"; fail=$((fail + 1)); }
+  build/langc cost "$f" >"$cw/cost.txt"
+  awk '{ sub(/^steps=/, "", $2); print $1, $2 }' "$cw/cost.txt" >"$cw/cwant.txt"
+  if ! node test/run-wasm.mjs --costs "$p" >"$cw/cgot.txt" 2>"$cw/w.err" || ! cmp -s "$cw/cwant.txt" "$cw/cgot.txt"; then
+    echo "FAIL crypto cost globals $f: $(head -n 1 "$cw/w.err") $(diff "$cw/cwant.txt" "$cw/cgot.txt" 2>/dev/null | head -n 4 | tr '\n' ' ')"
+    fail=$((fail + 1))
+  fi
+  if ! node test/run-wasm.mjs --costs "$m" >"$cw/cmgot.txt" 2>"$cw/w.err" || ! cmp -s "$cw/cwant.txt" "$cw/cmgot.txt"; then
+    echo "FAIL crypto meter cost globals $f: $(head -n 1 "$cw/w.err") $(diff "$cw/cwant.txt" "$cw/cmgot.txt" 2>/dev/null | head -n 4 | tr '\n' ' ')"
+    fail=$((fail + 1))
+  fi
+  if ! node test/run-wasm.mjs "$m" - <"$cw/cases.txt" >"$cw/meter.txt" 2>"$cw/w.err"; then
+    echo "FAIL crypto meter node $f: $(head -n 1 "$cw/w.err")"
+    fail=$((fail + 1))
+    continue
+  fi
+  paste -d '|' "$cw/cases.txt" "$cw/plain.txt" "$cw/meter.txt" | awk -F '|' -v cf="$cw/cost.txt" '
+    BEGIN { while ((getline line < cf) > 0) { split(line, a, " "); sub(/^steps=/, "", a[2]); bound[a[1]] = a[2] } }
+    { name = $1; sub(/ .*/, "", name); sub(/@.*/, "", name)
+      i = index($3, " steps=")
+      got = i > 0 ? substr($3, 1, i - 1) : $3
+      n = i > 0 ? substr($3, i + 7) : ""
+      if (got != $2) print "diff " $0
+      if (n == "" || !(name in bound) || n + 0 > bound[name] + 0) print "over " $0 }' >"$cw/mbad.txt"
+  diffs=$(rg -c '^diff ' "$cw/mbad.txt" || echo 0)
+  overs=$(rg -c '^over ' "$cw/mbad.txt" || echo 0)
+  cw_over=$((cw_over + overs))
+  [ "$diffs" -eq 0 ] || { echo "FAIL crypto meter $f: $diffs results differ, first $(rg -m 1 '^diff ' "$cw/mbad.txt")"; fail=$((fail + 1)); }
+  [ "$overs" -eq 0 ] || { echo "FAIL crypto meter $f: $overs over bound, first $(rg -m 1 '^over ' "$cw/mbad.txt")"; fail=$((fail + 1)); }
+  # Underfunded check (budget B - 1 vs B) on the deepest entry of this module.
+  uinfo=$(awk '{ d = $4; sub(/^depth=/, "", d); s = $2; sub(/^steps=/, "", s); if (d + 0 > bd || (d + 0 == bd && s + 0 > bs)) { bd = d + 0; bs = s + 0; bn = $1 } } END { print bn, bs, bd }' "$cw/cost.txt")
+  set -- $uinfo
+  uname=$1; ubound=$2; udepth=$3
+  [ "$udepth" -ge 3 ] || { echo "FAIL crypto depth $f: want depth >= 3 for $uname, got $udepth"; fail=$((fail + 1)); }
+  ucall=$(awk -v n="$uname" '{ k = $1; sub(/@.*/, "", k) } k == n { print; exit }' "$cw/cases.txt")
+  ubase=$(node test/run-wasm.mjs "$p" $ucall 2>&1 </dev/null) || true
+  ulow=$(node test/run-wasm.mjs --budget $((ubound - 1)) "$p" $ucall 2>&1 </dev/null) || true
+  uat=$(node test/run-wasm.mjs --budget "$ubound" "$p" $ucall 2>&1 </dev/null) || true
+  [ "$ulow" = "underfunded $ubound" ] || { echo "FAIL crypto underfunded $f $uname: want underfunded $ubound, got $ulow"; fail=$((fail + 1)); }
+  [ "$uat" = "$ubase" ] || { echo "FAIL crypto budget $f $uname: want $ubase, got $uat"; fail=$((fail + 1)); }
+done
+# Exact depth pins across all 8 crypto intrinsics (T-9).
+for pin in \
+  "test/ir/crypto.lang:h2:depth=3" \
+  "test/ir/crypto.lang:g1Ok:depth=3" \
+  "test/ir/crypto.lang:addOnly:depth=5" \
+  "test/ir/crypto.lang:addX:depth=6" \
+  "test/ir/crypto.lang:addNegY:depth=6" \
+  "test/ir/crypto.lang:mulX:depth=6" \
+  "test/ir/crypto.lang:keyOf:depth=4" \
+  "test/ir/crypto.lang:hpX:depth=4" \
+  "test/ir/zk-wasm.lang:signOk:depth=8" \
+  "test/ir/zk-wasm.lang:signVerify:depth=8" \
+  "test/restrict/zk.lang:verdictWithX:depth=8"; do
+  pf=${pin%%:*}; rest=${pin#*:}; pn=${rest%%:*}; pd=${rest#*:}
+  if ! build/langc cost "$pf" | awk -v n="$pn" -v d="$pd" '$1 == n && $4 == d { ok = 1 } END { exit !ok }'; then
+    echo "FAIL crypto depth pin $pf $pn: want $pd"
+    fail=$((fail + 1))
+  fi
+done
+# Unified gov + bn254 module: shared fe_*/ec0_*, Section 11 data, differential, --meter, and live amend.
+cat test/gov/ok-genesis.lang >"$cw/gov-crypto.lang"
+cat >>"$cw/gov-crypto.lang" <<'EOF'
+def hParam : U256 -> U256 := fun (w : U256) => hash (govParam 0) w
+def k0g : U256 := zkKey 0
+def p0g : G1 := ecMul g1Gen k0g
+def r1g : List G1 := cons p0g nil
+def sigOkGov : Flag -> Flag := fun (f : Flag) => option flagNo (fun (s : List U256) => zkVerifyAt r1g (govParam 0) (flagIf f 9u 8u) s) (zkSignAt r1g k0g (govParam 0) 9u)
+EOF
+if ! build/langc build "$cw/gov-crypto.lang" -o "$cw/gc-plain.wasm" 2>"$cw/w.err" ||
+  ! build/langc build "$cw/gov-crypto.lang" -o "$cw/gc-meter.wasm" --meter 2>>"$cw/w.err" ||
+  ! wasm-validate "$cw/gc-plain.wasm" 2>>"$cw/w.err" || ! wasm-validate "$cw/gc-meter.wasm" 2>>"$cw/w.err" ||
+  ! build/langc scan "$cw/gc-plain.wasm" >/dev/null 2>>"$cw/w.err" ||
+  ! build/langc scan "$cw/gc-meter.wasm" >/dev/null 2>>"$cw/w.err"; then
+  echo "FAIL gov+crypto build/scan: $(head -n 1 "$cw/w.err")"
+  fail=$((fail + 1))
+else
+  [ "$(gate_mem_same "$cw/gc-plain.wasm")" = "same" ] || { echo "FAIL gov+crypto memory min != max"; fail=$((fail + 1)); }
+  build/langc cost "$cw/gov-crypto.lang" >"$cw/gc-cost.txt"
+  awk '{ sub(/^steps=/, "", $2); print $1, $2 }' "$cw/gc-cost.txt" >"$cw/gc-cwant.txt"
+  node test/run-wasm.mjs --costs "$cw/gc-plain.wasm" >"$cw/gc-cgot.txt" 2>"$cw/w.err" &&
+    cmp -s "$cw/gc-cwant.txt" "$cw/gc-cgot.txt" || { echo "FAIL gov+crypto cost globals"; fail=$((fail + 1)); }
+  gc_h_want=$(build/langc eval "$cw/gov-crypto.lang" hParam 7u)
+  gc_h_got=$(node test/run-wasm.mjs "$cw/gc-plain.wasm" hParam@u256 7u)
+  [ "$gc_h_got" = "$gc_h_want" ] || { echo "FAIL gov+crypto hParam: want $gc_h_want, got $gc_h_got"; fail=$((fail + 1)); }
+  gc_s_yes=$(node test/run-wasm.mjs "$cw/gc-plain.wasm" sigOkGov 1)
+  gc_s_no=$(node test/run-wasm.mjs "$cw/gc-plain.wasm" sigOkGov 0)
+  [ "$gc_s_yes" = "1" ] && [ "$gc_s_no" = "0" ] || { echo "FAIL gov+crypto sigOkGov: got $gc_s_yes / $gc_s_no"; fail=$((fail + 1)); }
+  if ! node test/run-wasm.mjs --amend "$cw/gc-plain.wasm" test/gov/amend/amend-rows.txt >"$cw/gc-am-p.out" 2>"$cw/w.err" ||
+    ! node test/run-wasm.mjs --amend "$cw/gc-meter.wasm" test/gov/amend/amend-rows.txt --meter >"$cw/gc-am-m.out" 2>>"$cw/w.err" ||
+    ! cmp -s "$cw/gc-am-p.out" "$cw/gc-am-m.out"; then
+    echo "FAIL gov+crypto amend: $(head -n 1 "$cw/w.err")"
+    fail=$((fail + 1))
+  fi
+fi
+# Unapplied crypto op refuses with REFUSE_RUNTIME_CLOSURE (old word refusal removed).
+cat >"$cw/crypto-closure.lang" <<'EOF'
+def hfun : U256 -> U256 -> U256 := hash
+def bad : (f : Flag) -> Nat := fun (f : Flag) => option 0 (fun (g : U256 -> U256 -> U256) => 1) (flagIf f (some hfun) none)
+EOF
+build/langc check "$cw/crypto-closure.lang" >/dev/null 2>"$cw/w.err" || { echo "FAIL crypto-closure check: $(head -n 1 "$cw/w.err")"; fail=$((fail + 1)); }
+status=0
+first=$(build/langc ir "$cw/crypto-closure.lang" 2>&1 >/dev/null) || status=$?
+case "$status:$first" in
+  "1:langc: REFUSE_RUNTIME_CLOSURE: "*) ;;
+  *) echo "FAIL crypto-closure: want exit 1 REFUSE_RUNTIME_CLOSURE, got exit $status: $first"; fail=$((fail + 1)) ;;
+esac
+rm -rf "$cw"
+echo "crypto wasm: $cw_mods modules, $cw_cases cases, $cw_bad mismatches, $cw_over over bound"
+
+# S6 U4 (Q-S6-4 (a)): Wasm lowering of OP_ENTRY_ELIM (3-arm switch) and
+# bounded Map K V (uniform 32-byte scratch overlay nodes), differential grid,
+# --meter bounds, cost globals, scan 0 traps, and unapplied closure refusals.
+mw=$(mktemp -d "${TMPDIR:-/tmp}/langc-mapwasm.XXXXXX")
+mw_mods=0
+mw_cases=0
+mw_bad=0
+mw_over=0
+for f in test/ir/entry.lang test/ir/maps.lang test/restrict/maps.lang; do
+  mw_mods=$((mw_mods + 1))
+  p="$mw/plain.wasm"
+  m="$mw/meter.wasm"
+  if ! build/langc check "$f" >/dev/null 2>"$mw/w.err" ||
+    ! build/langc build "$f" -o "$p" 2>>"$mw/w.err" ||
+    ! build/langc build "$f" -o "$m" --meter 2>>"$mw/w.err" ||
+    ! wasm-validate "$p" 2>>"$mw/w.err" || ! wasm-validate "$m" 2>>"$mw/w.err" ||
+    ! wasm-objdump -x "$p" >/dev/null 2>>"$mw/w.err"; then
+    echo "FAIL map wasm $f: $(head -n 1 "$mw/w.err")"
+    fail=$((fail + 1))
+    continue
+  fi
+  mem=$(gate_mem_same "$p")
+  [ "$mem" = "same" ] || { echo "FAIL map wasm $f: memory min != max: $mem"; fail=$((fail + 1)); }
+  memm=$(gate_mem_same "$m")
+  [ "$memm" = "same" ] || { echo "FAIL map wasm meter $f: memory min != max: $memm"; fail=$((fail + 1)); }
+  status=0
+  build/langc scan "$p" >"$mw/scanp.out" 2>"$mw/w.err" || status=$?
+  [ "$status" -eq 0 ] || { echo "FAIL map scan plain $f: exit $status: $(head -n 1 "$mw/w.err")$(head -n 1 "$mw/scanp.out")"; fail=$((fail + 1)); }
+  status=0
+  build/langc scan "$m" >"$mw/scanm.out" 2>"$mw/w.err" || status=$?
+  [ "$status" -eq 0 ] || { echo "FAIL map scan meter $f: exit $status: $(head -n 1 "$mw/w.err")$(head -n 1 "$mw/scanm.out")"; fail=$((fail + 1)); }
+  build/langc ir "$f" | awk -f test/grid.awk >"$mw/cases.txt"
+  : >"$mw/want.txt"
+  while read -r call; do
+    status=0
+    name=${call%% *}
+    want=$(build/langc eval "$f" ${name%@*} ${call#"$name"} 2>/dev/null) || status=$?
+    [ "$status" -eq 0 ] || want="eval-exit-$status"
+    echo "$want" >>"$mw/want.txt"
+  done <"$mw/cases.txt"
+  if ! node test/run-wasm.mjs "$p" - <"$mw/cases.txt" >"$mw/plain.txt" 2>"$mw/w.err"; then
+    echo "FAIL map node $f: $(head -n 1 "$mw/w.err")"
+    fail=$((fail + 1))
+    continue
+  fi
+  mw_cases=$((mw_cases + $(rg -c '.' "$mw/cases.txt" || echo 0)))
+  paste -d '|' "$mw/cases.txt" "$mw/want.txt" "$mw/plain.txt" | awk -F '|' '$2 != $3' >"$mw/bad.txt"
+  bad=$(rg -c '.' "$mw/bad.txt" || echo 0)
+  mw_bad=$((mw_bad + bad))
+  [ "$bad" -eq 0 ] || { echo "FAIL map differential $f: $bad mismatches, first $(head -n 1 "$mw/bad.txt")"; fail=$((fail + 1)); }
+  build/langc cost "$f" >"$mw/cost.txt"
+  awk '{ sub(/^steps=/, "", $2); print $1, $2 }' "$mw/cost.txt" >"$mw/cwant.txt"
+  if ! node test/run-wasm.mjs --costs "$p" >"$mw/cgot.txt" 2>"$mw/w.err" || ! cmp -s "$mw/cwant.txt" "$mw/cgot.txt"; then
+    echo "FAIL map cost globals $f: $(head -n 1 "$mw/w.err") $(diff "$mw/cwant.txt" "$mw/cgot.txt" 2>/dev/null | head -n 4 | tr '\n' ' ')"
+    fail=$((fail + 1))
+  fi
+  if ! node test/run-wasm.mjs --costs "$m" >"$mw/cmgot.txt" 2>"$mw/w.err" || ! cmp -s "$mw/cwant.txt" "$mw/cmgot.txt"; then
+    echo "FAIL map meter cost globals $f: $(head -n 1 "$mw/w.err") $(diff "$mw/cwant.txt" "$mw/cmgot.txt" 2>/dev/null | head -n 4 | tr '\n' ' ')"
+    fail=$((fail + 1))
+  fi
+  if ! node test/run-wasm.mjs "$m" - <"$mw/cases.txt" >"$mw/meter.txt" 2>"$mw/w.err"; then
+    echo "FAIL map meter node $f: $(head -n 1 "$mw/w.err")"
+    fail=$((fail + 1))
+    continue
+  fi
+  paste -d '|' "$mw/cases.txt" "$mw/plain.txt" "$mw/meter.txt" | awk -F '|' -v cf="$mw/cost.txt" '
+    BEGIN { while ((getline line < cf) > 0) { split(line, a, " "); sub(/^steps=/, "", a[2]); bound[a[1]] = a[2] } }
+    { name = $1; sub(/ .*/, "", name); sub(/@.*/, "", name)
+      i = index($3, " steps=")
+      got = i > 0 ? substr($3, 1, i - 1) : $3
+      n = i > 0 ? substr($3, i + 7) : ""
+      if (got != $2) print "diff " $0
+      if (n == "" || !(name in bound) || n + 0 > bound[name] + 0) print "over " $0 }' >"$mw/mbad.txt"
+  diffs=$(rg -c '^diff ' "$mw/mbad.txt" || echo 0)
+  overs=$(rg -c '^over ' "$mw/mbad.txt" || echo 0)
+  mw_over=$((mw_over + overs))
+  [ "$diffs" -eq 0 ] || { echo "FAIL map meter $f: $diffs results differ from the plain module, first $(rg -m 1 '^diff ' "$mw/mbad.txt")"; fail=$((fail + 1)); }
+  [ "$overs" -eq 0 ] || { echo "FAIL map meter $f: $overs over bound, first $(rg -m 1 '^over ' "$mw/mbad.txt")"; fail=$((fail + 1)); }
+done
+# Unapplied mapGet and entry refuse with REFUSE_RUNTIME_CLOSURE.
+cat >"$mw/map-closure.lang" <<'EOF'
+def mgfun : Map Nat Nat -> Nat -> Nat := mapGet
+def badMap : (f : Flag) -> Nat := fun (f : Flag) => option 0 (fun (g : Map Nat Nat -> Nat -> Nat) => 1) (flagIf f (some mgfun) none)
+EOF
+build/langc check "$mw/map-closure.lang" >/dev/null 2>"$mw/w.err" || { echo "FAIL map-closure check: $(head -n 1 "$mw/w.err")"; fail=$((fail + 1)); }
+status=0
+first=$(build/langc ir "$mw/map-closure.lang" 2>&1 >/dev/null) || status=$?
+case "$status:$first" in
+  "1:langc: REFUSE_RUNTIME_CLOSURE: "*) ;;
+  *) echo "FAIL map-closure: want exit 1 REFUSE_RUNTIME_CLOSURE, got exit $status: $first"; fail=$((fail + 1)) ;;
+esac
+cat >"$mw/entry-closure.lang" <<'EOF'
+def efun : (Nat -> Nat) -> (Nat -> Nat) -> (Nat -> Nat) -> Entry Nat -> Nat := entry
+def badEntry : (f : Flag) -> Nat := fun (f : Flag) => option 0 (fun (g : (Nat -> Nat) -> (Nat -> Nat) -> (Nat -> Nat) -> Entry Nat -> Nat) => 1) (flagIf f (some efun) none)
+EOF
+build/langc check "$mw/entry-closure.lang" >/dev/null 2>"$mw/w.err" || { echo "FAIL entry-closure check: $(head -n 1 "$mw/w.err")"; fail=$((fail + 1)); }
+status=0
+first=$(build/langc ir "$mw/entry-closure.lang" 2>&1 >/dev/null) || status=$?
+case "$status:$first" in
+  "1:langc: REFUSE_RUNTIME_CLOSURE: "*) ;;
+  *) echo "FAIL entry-closure: want exit 1 REFUSE_RUNTIME_CLOSURE, got exit $status: $first"; fail=$((fail + 1)) ;;
+esac
+rm -rf "$mw"
+echo "map wasm: $mw_mods modules, $mw_cases cases, $mw_bad mismatches, $mw_over over bound"
+
+ew=$(mktemp -d "${TMPDIR:-/tmp}/langc-erc3643.XXXXXX")
+# Swapping persistent map fields must read both tables before committing.
+printf '0\n9\n11\n7\n' > "$ew/map-copy.want"
+for meter in '' --meter; do
+  if ! build/langc build test/ir/state-map-copy.lang -o "$ew/map-copy.wasm" $meter ||
+    ! build/langc scan "$ew/map-copy.wasm" > "$ew/map-copy.scan" ||
+    ! printf 'swapMaps\nleftOne\nleftTwo\nrightOne\n' |
+      node test/run-wasm.mjs "$ew/map-copy.wasm" - > "$ew/map-copy.got" ||
+    ! cut -d " " -f 1 "$ew/map-copy.got" > "$ew/map-copy.values" ||
+    ! cmp -s "$ew/map-copy.want" "$ew/map-copy.values"; then
+    echo "FAIL state map copy $meter"
+    fail=$((fail + 1))
+  fi
+done
+
+# S6 U5 (Q-S6-4 (a), Q-S6-6 (a)): stateful ERC-3643 contract ABI on Wasm,
+# governed examples/erc3643.lang, live FROST amend, bLSAG register, Broken
+# forced transfer, underfunded and MAP_CAP=64 refusals, plain + meter vs eval.
+if ! build/langc check examples/erc3643.lang >/dev/null 2>"$ew/err" ||
+  ! build/langc build examples/erc3643.lang -o "$ew/plain.wasm" 2>>"$ew/err" ||
+  ! build/langc build examples/erc3643.lang -o "$ew/meter.wasm" --meter 2>>"$ew/err" ||
+  ! wasm-validate "$ew/plain.wasm" 2>>"$ew/err" || ! wasm-validate "$ew/meter.wasm" 2>>"$ew/err" ||
+  ! wasm-objdump -x "$ew/plain.wasm" >/dev/null 2>>"$ew/err"; then
+  echo "FAIL erc3643 build/validate: $(head -n 1 "$ew/err")"
+  fail=$((fail + 1))
+else
+  mem=$(gate_mem_same "$ew/plain.wasm")
+  [ "$mem" = "same" ] || { echo "FAIL erc3643 memory plain: want min == max, got $mem"; fail=$((fail + 1)); }
+  memm=$(gate_mem_same "$ew/meter.wasm")
+  [ "$memm" = "same" ] || { echo "FAIL erc3643 memory meter: want min == max, got $memm"; fail=$((fail + 1)); }
+  status=0
+  build/langc scan "$ew/plain.wasm" >"$ew/scanp.out" 2>"$ew/err" || status=$?
+  [ "$status" -eq 0 ] || { echo "FAIL erc3643 scan plain: exit $status: $(head -n 1 "$ew/err")$(head -n 1 "$ew/scanp.out")"; fail=$((fail + 1)); }
+  status=0
+  build/langc scan "$ew/meter.wasm" >"$ew/scanm.out" 2>"$ew/err" || status=$?
+  [ "$status" -eq 0 ] || { echo "FAIL erc3643 scan meter: exit $status: $(head -n 1 "$ew/err")$(head -n 1 "$ew/scanm.out")"; fail=$((fail + 1)); }
+  build/langc cost examples/erc3643.lang >"$ew/cost.txt" 2>"$ew/err"
+  awk '{ sub(/^steps=/, "", $2); print $1, $2 }' "$ew/cost.txt" >"$ew/cwant.txt"
+  if ! node test/run-wasm.mjs --costs "$ew/plain.wasm" >"$ew/cgot.txt" 2>"$ew/err" || ! cmp -s "$ew/cwant.txt" "$ew/cgot.txt"; then
+    echo "FAIL erc3643 cost globals plain: $(head -n 1 "$ew/err") $(diff "$ew/cwant.txt" "$ew/cgot.txt" 2>/dev/null | head -n 4 | tr '\n' ' ')"
+    fail=$((fail + 1))
+  fi
+  if ! node test/run-wasm.mjs --costs "$ew/meter.wasm" >"$ew/cmgot.txt" 2>"$ew/err" || ! cmp -s "$ew/cwant.txt" "$ew/cmgot.txt"; then
+    echo "FAIL erc3643 cost globals meter: $(head -n 1 "$ew/err") $(diff "$ew/cwant.txt" "$ew/cmgot.txt" 2>/dev/null | head -n 4 | tr '\n' ' ')"
+    fail=$((fail + 1))
+  fi
+  cat examples/erc3643.lang test/erc3643/tail-e0.lang >"$ew/e0.lang"
+  if ! build/langc check "$ew/e0.lang" >/dev/null 2>"$ew/err" ||
+    ! build/langc eval "$ew/e0.lang" report0 >"$ew/report0.txt" 2>>"$ew/err" ||
+    ! build/langc eval "$ew/e0.lang" s_pre_amend >"$ew/pre_state.txt" 2>>"$ew/err"; then
+    echo "FAIL erc3643 eval e0: $(head -n 1 "$ew/err")"
+    fail=$((fail + 1))
+  else
+    node test/run-wasm.mjs --state-to-lang "$ew/pre_state.txt" >"$ew/pre_state_lang.txt"
+    {
+      cat examples/erc3643.lang
+      printf '\n'
+      cat test/erc3643/amend-e1.lang
+      printf '\ndef s_pre_amend : State := '
+      cat "$ew/pre_state_lang.txt"
+      cat test/erc3643/tail-e1.lang
+    } >"$ew/e1.lang"
+    if ! build/langc check "$ew/e1.lang" >/dev/null 2>"$ew/err" ||
+      ! build/langc eval "$ew/e1.lang" report1 >"$ew/report1.txt" 2>>"$ew/err"; then
+      echo "FAIL erc3643 eval e1: $(head -n 1 "$ew/err")"
+      fail=$((fail + 1))
+    elif ! node test/run-wasm.mjs --erc3643 "$ew/plain.wasm" test/erc3643/rows.txt "$ew/report0.txt" "$ew/report1.txt" >"$ew/plain.out" 2>"$ew/err"; then
+      echo "FAIL erc3643 plain: $(head -n 1 "$ew/err")$(head -n 1 "$ew/plain.out")"
+      fail=$((fail + 1))
+    elif ! node test/run-wasm.mjs --erc3643 "$ew/meter.wasm" test/erc3643/rows.txt "$ew/report0.txt" "$ew/report1.txt" --meter >"$ew/meter.out" 2>"$ew/err"; then
+      echo "FAIL erc3643 meter: $(head -n 1 "$ew/err")$(head -n 1 "$ew/meter.out")"
+      fail=$((fail + 1))
+    elif ! cmp -s "$ew/plain.out" "$ew/meter.out"; then
+      echo "FAIL erc3643 plain vs meter output mismatch"
+      fail=$((fail + 1))
+    else
+      cat "$ew/meter.out"
+    fi
+  fi
+fi
+rm -rf "$ew"
 
 # design/DESIGN.md keeps the USER request byte-exact, so the scan skips it.
 if rg -n -g '!design/DESIGN.md' '\x{2013}|\x{2014}' . >/dev/null; then

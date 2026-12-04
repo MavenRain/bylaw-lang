@@ -24,6 +24,8 @@
 #include <string.h>
 
 #include "bound.h"
+#include "front/blsag.h"
+#include "wasm_bn254.h"
 
 #define TOP UINT64_MAX /* no bound */
 #define WORD_BYTES 8u
@@ -159,6 +161,8 @@ static uint64_t op_bound(IrOp op, uint64_t a, uint64_t b) {
       return 1;
     case IR_OP_MUL_HIGH: /* S3 U6b: no bound from the operand bounds */
       return TOP;
+    case IR_OP_AND: /* S6 U5: bitwise AND is at most either operand */
+      return smaller(a, b);
   }
   return TOP;
 }
@@ -270,6 +274,11 @@ static void collect_stmt(Writes *w, const IrStmt *st, int inner) {
       collect(w, &st->body, 1);
       return;
     case IR_STMT_RETURN:
+      return;
+    case IR_STMT_CRYPTO:
+      note(w, st->local, 0, 0);
+      return;
+    case IR_STMT_STORE:
       return;
   }
 }
@@ -394,6 +403,13 @@ static int stmt_has_cells(const IrStmt *st) {
         if (expr_has_cells(st->fields[k])) return 1;
       }
       return expr_has_cells(st->expr);
+    case IR_STMT_CRYPTO:
+      for (k = 0; k < st->field_count; k++) {
+        if (expr_has_cells(st->fields[k])) return 1;
+      }
+      return 0;
+    case IR_STMT_STORE:
+      return expr_has_cells(st->expr) || (st->field_count > 0u && expr_has_cells(st->fields[0]));
   }
   return 0;
 }
@@ -438,6 +454,64 @@ static void walk_loop(Pass *p, State *s, const IrStmt *st, unsigned loops) {
   state_free(&body);
 }
 
+static uint64_t crypto_ring_n(uint32_t ring_bound) {
+  return (ring_bound >= 1u && ring_bound <= BLSAG_RING_MAX)
+             ? (uint64_t)ring_bound
+             : (uint64_t)BLSAG_RING_MAX;
+}
+
+static uint64_t crypto_heap_bytes(IrCryptoOp op, uint32_t ring_bound) {
+  uint64_t n = crypto_ring_n(ring_bound);
+  switch (op) {
+    case IR_CRYPTO_HASH:
+    case IR_CRYPTO_ZK_KEY:
+      return 32u;
+    case IR_CRYPTO_G1_OF:
+      return 40u;
+    case IR_CRYPTO_EC_ADD:
+    case IR_CRYPTO_EC_MUL:
+    case IR_CRYPTO_ZK_HP_AT:
+      return 88u;
+    case IR_CRYPTO_ZK_SIGN_AT:
+      return 24u + 56u * (n + 3u);
+    case IR_CRYPTO_ZK_VERIFY_AT:
+      return 0u;
+  }
+  return 0u;
+}
+
+static uint64_t crypto_step_ticks(IrCryptoOp op, uint32_t ring_bound) {
+  uint64_t n = crypto_ring_n(ring_bound);
+  switch (op) {
+    case IR_CRYPTO_HASH:
+      return WB_COST_HASH;
+    case IR_CRYPTO_G1_OF:
+      return WB_COST_G1_OF;
+    case IR_CRYPTO_EC_ADD:
+      return WB_COST_EC_ADD;
+    case IR_CRYPTO_EC_MUL:
+      return WB_COST_EC_MUL;
+    case IR_CRYPTO_ZK_KEY:
+      return WB_COST_ZK_KEY;
+    case IR_CRYPTO_ZK_HP_AT:
+      return WB_COST_ZK_HP_AT;
+    case IR_CRYPTO_ZK_SIGN_AT:
+      return (uint64_t)WB_COST_SIGN_N1 + (n - 1u) * (uint64_t)WB_COST_SIGN_STEP;
+    case IR_CRYPTO_ZK_VERIFY_AT:
+      return (uint64_t)WB_COST_VERIFY_BASE + n * (uint64_t)WB_COST_VERIFY_STEP;
+  }
+  return 0u;
+}
+
+static void walk_crypto(Pass *p, State *s, const IrStmt *st, unsigned loops) {
+  size_t k;
+  for (k = 0; k < st->field_count; k++) (void)expr_bound(p, s, st->fields[k], loops);
+  forget(p, s, st->local);
+  s->bound[st->local] = st->crypto_op == IR_CRYPTO_ZK_VERIFY_AT ? 1u : TOP;
+  s->heap = sat_add(s->heap, crypto_heap_bytes(st->crypto_op, st->ring_bound));
+  s->steps = sat_add(s->steps, crypto_step_ticks(st->crypto_op, st->ring_bound));
+}
+
 static void walk_stmt(Pass *p, State *s, const IrStmt *st, unsigned loops) {
   s->steps = sat_add(s->steps, 1); /* S4 U1: each statement costs 1 */
   switch (st->kind) {
@@ -459,6 +533,13 @@ static void walk_stmt(Pass *p, State *s, const IrStmt *st, unsigned loops) {
       return;
     case IR_STMT_RETURN:
       (void)expr_bound(p, s, st->expr, loops);
+      return;
+    case IR_STMT_CRYPTO:
+      walk_crypto(p, s, st, loops);
+      return;
+    case IR_STMT_STORE:
+      (void)expr_bound(p, s, st->expr, loops);
+      if (st->field_count > 0u) (void)expr_bound(p, s, st->fields[0], loops);
       return;
   }
 }
@@ -539,4 +620,72 @@ IrHeapBound ir_cost_bound(const IrFunc *fn, uint64_t limit, uint64_t *steps, con
   state_free(&s);
   if (p.oom) return IR_HEAP_BOUND_OOM;
   return (p.open_steps || over) ? IR_HEAP_BOUND_NONE : IR_HEAP_BOUND_OK;
+}
+
+static uint32_t crypto_call_depth(IrCryptoOp op) {
+  switch (op) {
+    case IR_CRYPTO_HASH:
+      return WB_DEPTH_HASH;
+    case IR_CRYPTO_G1_OF:
+      return WB_DEPTH_G1_OF;
+    case IR_CRYPTO_EC_ADD:
+      return WB_DEPTH_EC_ADD;
+    case IR_CRYPTO_EC_MUL:
+      return WB_DEPTH_EC_MUL;
+    case IR_CRYPTO_ZK_KEY:
+      return WB_DEPTH_ZK_KEY;
+    case IR_CRYPTO_ZK_HP_AT:
+      return WB_DEPTH_ZK_HP_AT;
+    case IR_CRYPTO_ZK_SIGN_AT:
+      return WB_DEPTH_ZK_SIGN_AT;
+    case IR_CRYPTO_ZK_VERIFY_AT:
+      return WB_DEPTH_ZK_VERIFY_AT;
+  }
+  return 1u;
+}
+
+static uint32_t block_depth(const IrBlock *b);
+
+static uint32_t stmt_depth(const IrStmt *st) {
+  uint32_t d = 1u;
+  size_t k;
+  switch (st->kind) {
+    case IR_STMT_SET:
+    case IR_STMT_ALLOC:
+    case IR_STMT_RETURN:
+    case IR_STMT_STORE:
+      return 1u;
+    case IR_STMT_IF: {
+      uint32_t a = block_depth(&st->body);
+      uint32_t b = block_depth(&st->otherwise);
+      return a > b ? a : b;
+    }
+    case IR_STMT_SWITCH:
+      for (k = 0; k < st->arm_count; k++) {
+        uint32_t a = block_depth(&st->arms[k]);
+        if (a > d) d = a;
+      }
+      return d;
+    case IR_STMT_REPEAT:
+    case IR_STMT_WHILE:
+      return block_depth(&st->body);
+    case IR_STMT_CRYPTO:
+      return crypto_call_depth(st->crypto_op);
+  }
+  return 1u;
+}
+
+static uint32_t block_depth(const IrBlock *b) {
+  uint32_t d = 1u;
+  size_t i;
+  for (i = 0; i < b->count; i++) {
+    uint32_t a = stmt_depth(b->items[i]);
+    if (a > d) d = a;
+  }
+  return d;
+}
+
+/* S6 U3 (T-9): exact static call depth D of FN (1 without crypto). */
+uint32_t ir_call_depth(const IrFunc *fn) {
+  return block_depth(&fn->body);
 }

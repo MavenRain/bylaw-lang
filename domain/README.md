@@ -36,7 +36,7 @@ In the IR, a constructor value is a heap block. Word 0 is the constructor
 index, in declaration order. Each field has one word.
 A `fold` over a family with one recursive field lowers to a loop.
 A family with two or more recursive fields cannot be folded at run time
-(`REFUSE_RUNTIME_TREE`, see `docs/CAPABILITY.md`).
+(`REFUSE_RUNTIME_TREE`, see `docs/host/CAPABILITY.md`).
 
 ## The sample
 
@@ -57,9 +57,11 @@ declare a family, so the family must be here.
 ## How to replace the domain
 
 1. Write your families and definitions in `domain/domain.lang`. Keep the
-   names apart from the core names in `README.md`, the governance
-   readers `govEpoch`, `govRuleset` and `govParam`, and the keywords
-   `constitution` and `amendment` (S5).
+   names apart from the core names in `docs/host/README.md`, the
+   governance readers `govEpoch`, `govRuleset` and `govParam`, and the
+   keywords `constitution`, `amendment` (S5), `state`, `event` and
+   `rules` (where `state State` and `def init : State` mark a stateful
+   contract in S6).
 2. Change the examples and the tests that use the sample names:
    `examples/algebra.lang`, `examples/inventory.lang`,
    `examples/laws.lang`, `test/eval/expect.txt`,

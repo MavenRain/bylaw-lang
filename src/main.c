@@ -57,11 +57,10 @@ static const struct {
   {"frost", CMD_FROST},
 };
 
-/* S4 U1 (Q-S4-2 (a)): `NAME steps=S heap=H depth=D`. The IR has no call
-   statement, so the call depth of each entry is 1 (PLAN T-9). */
+/* S4 U1 (Q-S4-2 (a)), S6 U3 (T-9): `NAME steps=S heap=H depth=D`. */
 static void cost_line(const IrFunc *fn, FILE *out) {
-  fprintf(out, "%s steps=%llu heap=%llu depth=1\n", fn->name, (unsigned long long)fn->steps,
-          (unsigned long long)fn->heap_bytes);
+  fprintf(out, "%s steps=%llu heap=%llu depth=%u\n", fn->name, (unsigned long long)fn->steps,
+          (unsigned long long)fn->heap_bytes, (unsigned)fn->depth);
 }
 
 static int usage(FILE *err) {

@@ -124,6 +124,11 @@ typedef enum {
   CARRIER_SUM
 } Carrier;
 
+/* S6 U4 (D2): key sort carried in Core.inst / Value.inst on OP_KMAP_GET and
+   OP_KMAP_SET (Nat -> scalar; U256 and Addr -> 4-limb word). */
+#define KMAP_KEY_SCALAR 0u
+#define KMAP_KEY_WORD 1u
+
 typedef enum {
   CORE_VAR,    /* index: de Bruijn index */
   CORE_GLOBAL, /* index: definition number */
@@ -145,7 +150,8 @@ struct Core {
   const U256 *word; /* WORD: the limbs */
   Op op;
   /* OP_FAMILY, OP_FOLD_FAMILY: the family. OP_CTOR, OP_PROJ: the
-     constructor. OP_PURE, OP_MAP, OP_BIND, OP_FILTER: the Carrier. */
+     constructor. OP_PURE, OP_MAP, OP_BIND, OP_FILTER: the Carrier.
+     OP_KMAP_GET, OP_KMAP_SET: KMAP_KEY_SCALAR or KMAP_KEY_WORD. */
   uint32_t inst;
   uint32_t field; /* OP_PROJ: the field number */
   const char *name;

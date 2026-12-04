@@ -1,0 +1,207 @@
+-- S6 U5 (Q-S6-4 (a), Q-S6-6 (a)): governed stateful ERC-3643 compliance module.
+-- Exports the 8 section 5 entries: canTransfer, transferred (with Broken on
+-- forced transfer), created, destroyed, isVerified, issue, register, amend.
+-- Governance parameters (govParam 0..4): pCapN, pCapCN, pLockD, pRegD, bound.
+-- govRuleset: 0 = passCls only (Reg S), 1 = passCls or live verified receiver.
+
+constitution
+  rulesets 2
+  epoch 0
+  threshold 2
+  ruleset 0
+  params 0x2u 0x3u 0x15180u 0x1e13380u 0xeeu
+  group 0x032fd6b0178431a59a8afb06fe296e901642ba95c76ee605691d3ea60c62cd2e29
+  members 0x039b12a8be6b7e5329bdb6817abf2eebf0138200b3b8cf743ee940346d6c2ad661 0x03fb292c40ecd83fdb40efa3bc3310e57f87e944424ffe7d97df3381e79ce5f88a 0x039bf585875418bd4cbcd36c8f3926d1db004a9eb52d3a22bb7561b42effc2400f
+
+-- A move: a transfer, a mint or a burn.
+def Move : Type 0 := Sum (Prod Addr (Prod Addr U256)) (Sum (Prod Addr U256) (Prod Addr U256))
+def transfer : Addr -> Addr -> U256 -> Move :=
+  fun (f : Addr) (t : Addr) (x : U256) => inl (pair f (pair t x))
+def mint : Addr -> U256 -> Move := fun (t : Addr) (x : U256) => inr (inl (pair t x))
+def burn : Addr -> U256 -> Move := fun (f : Addr) (x : U256) => inr (inr (pair f x))
+
+-- Persistent state: 10 bounded maps (MAP_CAP = 64 each) + holders scalar.
+-- Caps, durations and the bound token come from govParam 0..4 so live FROST
+-- amend updates them (DV3).
+state State := makeState (bal : Map Addr U256) (holders : U256) (holdersIn : Map U256 U256) (lockEnd : Map Addr Nat) (used : Map U256 Flag) (clsOf : Map Addr U256) (expires : Map Addr Nat) (ringX : Map U256 U256) (ringY : Map U256 U256) (issuers : Map Addr Flag) (passCls : Map U256 Flag)
+
+def noAddr : Addr := 0x0000000000000000000000000000000000000000
+def issuer0 : Addr := 0x00000000000000000000000000000000000000e1
+def init : State :=
+  makeState mapEmpty 0u mapEmpty mapEmpty mapEmpty mapEmpty mapEmpty mapEmpty mapEmpty
+    (mapSet mapEmpty issuer0 flagYes) (mapSet mapEmpty 0u flagYes)
+
+-- Contract events (Out constructors 3, 4, 5).
+event Issued (issuedClass : U256) (issuedSlot : U256)
+event Registered (regClass : U256) (regX : U256) (regY : U256)
+event Broken (brokenFrom : Addr) (brokenTo : Addr) (brokenAmount : U256)
+
+def both : Flag -> Flag -> Flag := fun (a : Flag) (b : Flag) => flagIf a b flagNo
+def notF : Flag -> Flag := fun (a : Flag) => flagIf a flagNo flagYes
+def inc : U256 -> Flag -> U256 := fun (n : U256) (c : Flag) => flagIf c (flagIf (u256AddOk n 1u) (u256Add n 1u) n) n
+def dec : U256 -> Flag -> U256 := fun (n : U256) (c : Flag) => flagIf c (u256Sub n 1u) n
+def bump : Map U256 U256 -> U256 -> Flag -> Map U256 U256 :=
+  fun (m : Map U256 U256) (k : U256) (c : Flag) => mapSet m k (inc (mapGet m k) c)
+def drop : Map U256 U256 -> U256 -> Flag -> Map U256 U256 :=
+  fun (m : Map U256 U256) (k : U256) (c : Flag) => mapSet m k (dec (mapGet m k) c)
+def later : Nat -> Nat -> Nat := fun (a : Nat) (b : Nat) => flagIf (natLe a b) b a
+def paramNat : Nat -> Nat := fun (i : Nat) => flagIf (u256Le (govParam i) 18446744073709551615u) (toNat (govParam i)) 0
+def clsCode : State -> Addr -> U256 := fun (s : State) (a : Addr) => mapGet (clsOf s) a
+
+def gains : U256 -> U256 -> Flag := fun (b : U256) (x : U256) => both (notF (u256Eq x 0u)) (u256Eq b 0u)
+def loses : U256 -> U256 -> Flag := fun (b : U256) (x : U256) => both (notF (u256Eq b 0u)) (u256Le b x)
+
+def stepT : State -> Addr -> Addr -> U256 -> Entry State :=
+  fun (s : State) (f : Addr) (t : Addr) (x : U256) =>
+    flagIf (addrEq f t) (ok s) (flagIf (u256AddOk (mapGet (bal s) t) x) (ok (makeState
+      (mapSet (mapSet (bal s) f (flagIf (addrEq f t) (mapGet (bal s) f) (u256Sub (mapGet (bal s) f) x)))
+        t (flagIf (addrEq f t) (mapGet (bal s) t) (u256Add (mapGet (bal s) t) x)))
+      (dec (inc (holders s) (both (notF (addrEq f t)) (gains (mapGet (bal s) t) x)))
+        (both (notF (addrEq f t)) (loses (mapGet (bal s) f) x)))
+      (drop (bump (holdersIn s) (clsCode s t) (both (notF (addrEq f t)) (gains (mapGet (bal s) t) x)))
+        (clsCode s f) (both (notF (addrEq f t)) (loses (mapGet (bal s) f) x)))
+      (lockEnd s)
+      (used s) (clsOf s) (expires s) (ringX s) (ringY s)
+      (issuers s) (passCls s)))
+      (refused 2))
+
+def stepM : State -> Env -> Addr -> U256 -> Entry State :=
+  fun (s : State) (e : Env) (t : Addr) (x : U256) =>
+    flagIf (u256Eq x 0u) (ok s) (flagIf (u256AddOk (mapGet (bal s) t) x) (flagIf (natAddOk (now e) (paramNat 2)) (ok (makeState
+      (mapSet (bal s) t (u256Add (mapGet (bal s) t) x))
+      (inc (holders s) (gains (mapGet (bal s) t) x))
+      (bump (holdersIn s) (clsCode s t) (gains (mapGet (bal s) t) x))
+      (mapSet (lockEnd s) t (flagIf (u256Eq x 0u) (mapGet (lockEnd s) t) (later (mapGet (lockEnd s) t) (natAdd (now e) (paramNat 2)))))
+      (used s) (clsOf s) (expires s) (ringX s) (ringY s)
+      (issuers s) (passCls s)))
+      (refused 2))
+      (refused 2))
+
+def stepB : State -> Addr -> U256 -> Entry State :=
+  fun (s : State) (f : Addr) (x : U256) =>
+    ok (makeState
+      (mapSet (bal s) f (u256Sub (mapGet (bal s) f) x))
+      (dec (holders s) (loses (mapGet (bal s) f) x))
+      (drop (holdersIn s) (clsCode s f) (loses (mapGet (bal s) f) x))
+      (lockEnd s)
+      (used s) (clsOf s) (expires s) (ringX s) (ringY s)
+      (issuers s) (passCls s))
+
+def step : State -> Env -> Move -> Entry State :=
+  fun (s : State) (e : Env) (m : Move) =>
+    either (fun (p : Prod Addr (Prod Addr U256)) => stepT s (first p) (first (second p)) (second (second p)))
+      (fun (q : Sum (Prod Addr U256) (Prod Addr U256)) =>
+        either (fun (p : Prod Addr U256) => stepM s e (first p) (second p))
+          (fun (p : Prod Addr U256) => stepB s (first p) (second p)) q)
+      m
+
+def stateOr : State -> Entry State -> State :=
+  fun (s : State) (r : Entry State) => entry (fun (t : State) => t) (fun (n : Nat) => s) (fun (n : Nat) => s) r
+def stepS : State -> Env -> Move -> State := fun (s : State) (v : Env) (m : Move) => stateOr s (step s v m)
+def withOut : List Out -> Entry State -> Entry (Prod State (List Out)) :=
+  fun (o : List Out) (r : Entry State) =>
+    entry (fun (t : State) => ok (pair t o)) (fun (n : Nat) => refused n) (fun (n : Nat) => underfunded n) r
+
+-- L9: bound token comes from govParam 4 (0u = unbound).
+def fromToken : State -> Env -> Flag :=
+  fun (s : State) (e : Env) => both (notF (u256Eq (govParam 4) 0u)) (u256Eq (addrToU256 (caller e)) (govParam 4))
+
+def capC : U256 := 0u
+def inSet : State -> U256 -> Flag := fun (s : State) (k : U256) => mapGet (passCls s) k
+def moveFrom : Move -> Addr :=
+  fun (m : Move) =>
+    either (fun (p : Prod Addr (Prod Addr U256)) => first p)
+      (fun (q : Sum (Prod Addr U256) (Prod Addr U256)) =>
+        either (fun (p : Prod Addr U256) => noAddr) (fun (p : Prod Addr U256) => first p) q)
+      m
+def moveTo : Move -> Addr :=
+  fun (m : Move) =>
+    either (fun (p : Prod Addr (Prod Addr U256)) => first (second p))
+      (fun (q : Sum (Prod Addr U256) (Prod Addr U256)) =>
+        either (fun (p : Prod Addr U256) => first p) (fun (p : Prod Addr U256) => noAddr) q)
+      m
+
+-- Compliance rules backed by govParam 0, govParam 1 and govRuleset.
+def holderCap : State -> Env -> Move -> Flag :=
+  fun (s : State) (e : Env) (m : Move) => u256Le (holders (stepS s e m)) (govParam 0)
+def classCap : State -> Env -> Move -> Flag :=
+  fun (s : State) (e : Env) (m : Move) => u256Le (mapGet (holdersIn (stepS s e m)) capC) (govParam 1)
+def countryIn : State -> Env -> Move -> Flag :=
+  fun (s : State) (e : Env) (m : Move) =>
+    flagIf (natEq govRuleset 0)
+      (inSet s (clsCode s (moveTo m)))
+      (flagIf (inSet s (clsCode s (moveTo m))) flagYes (notF (natLe (mapGet (expires s) (moveTo m)) (now e))))
+def lockUp : State -> Env -> Move -> Flag :=
+  fun (s : State) (e : Env) (m : Move) => natLe (mapGet (lockEnd s) (moveFrom m)) (now e)
+
+-- Export 1: canTransfer.
+rules allowed State Move transfer := holderCap | classCap | countryIn | lockUp
+
+-- Exports 2, 3, 4: transferred (forced transfer records Broken), created, destroyed.
+def transferred : (env : Env) -> (s : State) -> (f t : Addr) -> (x : U256) -> Entry (Prod State (List Out)) :=
+  fun (env : Env) (s : State) (f t : Addr) (x : U256) =>
+    flagIf (fromToken s env)
+      (withOut (flagIf (canTransfer env s f t x) nil (cons (Broken f t x) nil))
+        (step s env (transfer f t x)))
+      (refused 1)
+
+def created : (env : Env) -> (s : State) -> (t : Addr) -> (x : U256) -> Entry (Prod State (List Out)) :=
+  fun (env : Env) (s : State) (t : Addr) (x : U256) =>
+    flagIf (fromToken s env) (withOut nil (step s env (mint t x))) (refused 1)
+
+def destroyed : (env : Env) -> (s : State) -> (f : Addr) -> (x : U256) -> Entry (Prod State (List Out)) :=
+  fun (env : Env) (s : State) (f : Addr) (x : U256) =>
+    flagIf (fromToken s env) (withOut nil (step s env (burn f x))) (refused 1)
+
+-- Export 5: isVerified.
+def isVerified : (env : Env) -> (s : State) -> (w : Addr) -> Flag :=
+  fun (env : Env) (s : State) (w : Addr) => notF (natLe (mapGet (expires s) w) (now env))
+
+-- Credential rings and bLSAG registration helpers.
+def slot : U256 -> U256 -> U256 :=
+  fun (c : U256) (i : U256) => flagIf (u256AddOk c c) (flagIf (u256AddOk (u256Add c c) i) (u256Add (u256Add c c) i) 0u) 0u
+def ringKey : State -> U256 -> U256 -> Option G1 :=
+  fun (s : State) (c : U256) (i : U256) =>
+    flagIf (both (u256AddOk c c) (u256Le i 1u))
+      (g1Of (mapGet (ringX s) (slot c i)) (mapGet (ringY s) (slot c i)))
+      none
+def keepKey : Option G1 -> List G1 -> List G1 :=
+  fun (o : Option G1) (rest : List G1) => option rest (fun (q : G1) => cons q rest) o
+def ring : State -> U256 -> List G1 :=
+  fun (s : State) (c : U256) => keepKey (ringKey s c 0u) (keepKey (ringKey s c 1u) nil)
+def setKey : State -> U256 -> U256 -> U256 -> State :=
+  fun (s : State) (k : U256) (kx : U256) (ky : U256) =>
+    makeState (bal s) (holders s) (holdersIn s) (lockEnd s)
+      (used s) (clsOf s) (expires s) (mapSet (ringX s) k kx) (mapSet (ringY s) k ky)
+      (issuers s) (passCls s)
+
+-- Export 6: issue.
+def issue : (env : Env) -> (s : State) -> (c i kx ky : U256) -> Entry (Prod State (List Out)) :=
+  fun (env : Env) (s : State) (c i kx ky : U256) =>
+    flagIf (both (mapGet (issuers s) (caller env)) (u256Le i 1u))
+      (flagIf (u256AddOk c c)
+        (ok (pair (setKey s (slot c i) kx ky) (cons (Issued c i) nil)))
+        (refused 2))
+      (refused 1)
+
+def regOk : State -> Env -> U256 -> List U256 -> U256 -> U256 -> Flag :=
+  fun (s : State) (e : Env) (c : U256) (sig : List U256) (ix : U256) (iy : U256) =>
+    both (zkVerifyAt (ring s c) (addrToU256 (self e)) (addrToU256 (caller e)) sig)
+      (both (notF (mapGet (used s) (hash ix iy)))
+        (flagIf (u256Eq (mapGet (bal s) (caller e)) 0u) flagYes (u256Eq (clsCode s (caller e)) c)))
+
+def regSet : State -> Env -> U256 -> U256 -> U256 -> Entry State :=
+  fun (s : State) (e : Env) (c : U256) (ix : U256) (iy : U256) =>
+    flagIf (natAddOk (now e) (paramNat 3))
+      (ok (makeState (bal s) (holders s) (holdersIn s) (lockEnd s)
+        (mapSet (used s) (hash ix iy) flagYes) (mapSet (clsOf s) (caller e) c)
+        (mapSet (expires s) (caller e) (natAdd (now e) (paramNat 3))) (ringX s) (ringY s)
+        (issuers s) (passCls s)))
+      (refused 2)
+
+-- Export 7: register (Export 8 is governance amend).
+def register : (env : Env) -> (s : State) -> (c c1 s1 s2 ix iy : U256) -> Entry (Prod State (List Out)) :=
+  fun (env : Env) (s : State) (c c1 s1 s2 ix iy : U256) =>
+    flagIf (regOk s env c (cons c1 (cons s1 (cons s2 (cons ix (cons iy nil))))) ix iy)
+      (withOut (cons (Registered c ix iy) nil) (regSet s env c ix iy))
+      (refused 1)

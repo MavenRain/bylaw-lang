@@ -36,8 +36,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "front/blsag.h"
 #include "front/gov.h"
 #include "target.h"
+#include "wasm_bn254.h"
 #include "wasm_frost.h"
 
 #define WASM_DEPTH_MAX 2000u
@@ -53,6 +55,7 @@ enum {
   OP_BR_TABLE = 0x0E,
   OP_RETURN = 0x0F,
   OP_CALL = 0x10,
+  OP_DROP = 0x1A,
   OP_SELECT = 0x1B,
   OP_LOCAL_GET = 0x20,
   OP_LOCAL_SET = 0x21,
@@ -70,7 +73,9 @@ enum {
   OP_I32_CONST = 0x41,
   OP_I64_CONST = 0x42,
   OP_I32_EQZ = 0x45,
+  OP_I32_EQ = 0x46,
   OP_I32_LT_U = 0x49,
+  OP_I32_GT_U = 0x4B,
   OP_I32_GE_U = 0x4F,
   OP_I64_EQZ = 0x50,
   OP_I64_EQ = 0x51,
@@ -88,6 +93,7 @@ enum {
   OP_I64_SUB = 0x7D,
   OP_I64_MUL = 0x7E,
   OP_I64_DIV_U = 0x80,
+  OP_I64_AND = 0x83,
   OP_I64_SHR_U = 0x88,
   OP_I32_WRAP_I64 = 0xA7,
   OP_I64_EXTEND_I32_U = 0xAD,
@@ -119,7 +125,10 @@ typedef struct {
   FILE *err;
   uint32_t base; /* S3 U6a part c (D6): the Wasm local of IR local 0 */
   uint32_t meter; /* S4 U2 (D2): 1 for the part TARGET_PART_METER, else 0 */
-  uint64_t heap_base; /* S5 U4a (D6): per-call heap start from heap_start(): WF_AM_HEAP when governed, else 0 */
+  uint64_t heap_base; /* S5 U4a (D6), S6 U3: per-call heap start from heap_start() */
+  uint32_t bn_fbase; /* S6 U3: BN function base when uses_bn254 != 0 */
+  uint32_t bn_mbase; /* S6 U3: BN linear-memory base when uses_bn254 != 0 */
+  int uses_bn254; /* S6 U3: 1 when prog->uses_bn254 != 0 */
 } Sink;
 
 typedef int (*Part)(Sink *s, const void *arg);
@@ -174,9 +183,11 @@ static int put_cost_name(Sink *s, const char *name) {
 
 /* Writes the byte size of PART, then PART. */
 static int sized(Sink *s, Part part, const void *arg) {
-  /* S4 U2 (D2): the counting sink copies the meter flag, so the size pass and
-     the write pass give the same bytes. */
-  Sink count = {NULL, 0, s->err, 0, s->meter, s->heap_base};
+  /* S4 U2 (D2), S6 U3: the counting sink inherits all flags and bases. */
+  Sink count = *s;
+  count.out = NULL;
+  count.count = 0;
+  count.base = 0;
   return part(&count, arg) && put_uleb(s, count.count) && part(s, arg);
 }
 
@@ -276,6 +287,8 @@ static int emit_op(Sink *s, IrOp op, uint32_t t) {
              prod_hi(s, t, 1, 0) && put_byte(s, OP_I64_ADD) && prod_hi(s, t, 0, 0) && prod_lo(s, t, 0, 1) &&
              put_byte(s, OP_I64_ADD) && prod_lo(s, t, 1, 0) && put_byte(s, OP_I64_ADD) && i64_const(s, 32) &&
              put_byte(s, OP_I64_SHR_U) && put_byte(s, OP_I64_ADD);
+    case IR_OP_AND:
+      return put_byte(s, OP_I64_AND);
   }
   return 0;
 }
@@ -346,6 +359,321 @@ static int emit_loop(Sink *s, const IrStmt *st, int is_while, uint32_t t, unsign
          put_byte(s, OP_END);
 }
 
+/* S4 U2 (D5): $steps := $steps + N (global 1). i64.add wraps: no trap (R1). */
+static int meter_add(Sink *s, uint64_t n) {
+  return op2(s, OP_GLOBAL_GET, 1) && i64_const(s, n) && put_byte(s, OP_I64_ADD) && op2(s, OP_GLOBAL_SET, 1);
+}
+
+static int mem_op(Sink *s, unsigned op, unsigned align, uint32_t off);
+
+/* S6 U3: copy 32-byte U256 from IR i64 pointer SRC to constant DST. */
+static int cr_copy_u256_const(Sink *s, uint32_t src_i64, uint32_t dst_const) {
+  uint32_t k;
+  int ok = 1;
+  for (k = 0; k < 4u && ok; k++) {
+    ok = i32_const(s, dst_const + 8u * k) &&
+         op2(s, OP_LOCAL_GET, src_i64) && put_byte(s, OP_I32_WRAP_I64) &&
+         memarg(s, OP_I64_LOAD, k) && memarg(s, OP_I64_STORE, 0);
+  }
+  return ok;
+}
+
+/* S6 U3: copy 32-byte U256 from IR i64 pointer SRC to i32 pointer DST + OFF. */
+static int cr_copy_u256_dyn(Sink *s, uint32_t src_i64, uint32_t dst_i32, uint32_t off) {
+  uint32_t k;
+  int ok = 1;
+  for (k = 0; k < 4u && ok; k++) {
+    ok = op2(s, OP_LOCAL_GET, dst_i32) &&
+         op2(s, OP_LOCAL_GET, src_i64) && put_byte(s, OP_I32_WRAP_I64) &&
+         memarg(s, OP_I64_LOAD, k) && mem_op(s, OP_I64_STORE, ALIGN_WORD, off + 8u * k);
+  }
+  return ok;
+}
+
+/* S6 U3: copy 32-byte U256 from i32 pointer SRC to IR i64 pointer DST. */
+static int cr_copy_u256_from_i32(Sink *s, uint32_t src_i32, uint32_t dst_i64) {
+  uint32_t k;
+  int ok = 1;
+  for (k = 0; k < 4u && ok; k++) {
+    ok = op2(s, OP_LOCAL_GET, dst_i64) && put_byte(s, OP_I32_WRAP_I64) &&
+         op2(s, OP_LOCAL_GET, src_i32) && memarg(s, OP_I64_LOAD, k) &&
+         memarg(s, OP_I64_STORE, k);
+  }
+  return ok;
+}
+
+/* S6 U3: copy G1 pair [0, ptr_x, ptr_y] from G1_I64 to constant 64-byte DST. */
+static int cr_copy_g1_const(Sink *s, uint32_t g1_i64, uint32_t dst_const, uint32_t tmp_i64) {
+  return op2(s, OP_LOCAL_GET, g1_i64) && put_byte(s, OP_I32_WRAP_I64) &&
+         memarg(s, OP_I64_LOAD, 1) && op2(s, OP_LOCAL_SET, tmp_i64) &&
+         cr_copy_u256_const(s, tmp_i64, dst_const) &&
+         op2(s, OP_LOCAL_GET, g1_i64) && put_byte(s, OP_I32_WRAP_I64) &&
+         memarg(s, OP_I64_LOAD, 2) && op2(s, OP_LOCAL_SET, tmp_i64) &&
+         cr_copy_u256_const(s, tmp_i64, dst_const + 32u);
+}
+
+/* S6 U3: allocate G1 pair [0, XY, XY + 32] into OUT_I64. */
+static int cr_alloc_g1_pair(Sink *s, uint32_t xy_i64, uint32_t out_i64) {
+  return i32_const(s, 24) && op2(s, OP_CALL, FUNC_ALLOC) && op2(s, OP_LOCAL_TEE, out_i64) &&
+         put_byte(s, OP_I32_WRAP_I64) && i64_const(s, 0) && memarg(s, OP_I64_STORE, 0) &&
+         op2(s, OP_LOCAL_GET, out_i64) && put_byte(s, OP_I32_WRAP_I64) &&
+         op2(s, OP_LOCAL_GET, xy_i64) && memarg(s, OP_I64_STORE, 1) &&
+         op2(s, OP_LOCAL_GET, out_i64) && put_byte(s, OP_I32_WRAP_I64) &&
+         op2(s, OP_LOCAL_GET, xy_i64) && i64_const(s, 32) && put_byte(s, OP_I64_ADD) &&
+         memarg(s, OP_I64_STORE, 2);
+}
+
+/* S6 U3: allocate 1-word tag-0 block [0] (none / nil) into OUT_I64. */
+static int cr_alloc_none(Sink *s, uint32_t out_i64) {
+  return i32_const(s, 8) && op2(s, OP_CALL, FUNC_ALLOC) && op2(s, OP_LOCAL_TEE, out_i64) &&
+         put_byte(s, OP_I32_WRAP_I64) && i64_const(s, 0) && memarg(s, OP_I64_STORE, 0);
+}
+
+/* S6 U3: allocate 2-word tag-1 block [1, PAYLOAD] (some) into OUT_I64. */
+static int cr_alloc_some(Sink *s, uint32_t payload_i64, uint32_t out_i64) {
+  return i32_const(s, 16) && op2(s, OP_CALL, FUNC_ALLOC) && op2(s, OP_LOCAL_TEE, out_i64) &&
+         put_byte(s, OP_I32_WRAP_I64) && i64_const(s, 1) && memarg(s, OP_I64_STORE, 0) &&
+         op2(s, OP_LOCAL_GET, out_i64) && put_byte(s, OP_I32_WRAP_I64) &&
+         op2(s, OP_LOCAL_GET, payload_i64) && memarg(s, OP_I64_STORE, 1);
+}
+
+/* S6 U3: unpack List G1 at RING_LOC into bn_mbase + WB_OFF_IO_RING.
+   Sets i32 local T+7 to count (0..28, or 29 if list has > 28 items). */
+static int cr_unpack_ring(Sink *s, uint32_t ring_loc, uint32_t t) {
+  uint32_t cur = t + 4u;
+  uint32_t elem = t + 5u;
+  uint32_t coord = t + 6u;
+  uint32_t loc_n = t + 7u;
+  uint32_t loc_dst = t + 9u;
+  return op2(s, OP_LOCAL_GET, ring_loc) && op2(s, OP_LOCAL_SET, cur) &&
+         i32_const(s, 0) && op2(s, OP_LOCAL_SET, loc_n) &&
+         i32_const(s, s->bn_mbase + WB_OFF_IO_RING) && op2(s, OP_LOCAL_SET, loc_dst) &&
+         put_byte(s, OP_BLOCK) && put_byte(s, TYPE_EMPTY) &&
+         put_byte(s, OP_LOOP) && put_byte(s, TYPE_EMPTY) &&
+         op2(s, OP_LOCAL_GET, cur) && put_byte(s, OP_I32_WRAP_I64) &&
+         memarg(s, OP_I64_LOAD, 0) && put_byte(s, OP_I64_EQZ) && op2(s, OP_BR_IF, 1) &&
+         op2(s, OP_LOCAL_GET, loc_n) && i32_const(s, BLSAG_RING_MAX) && put_byte(s, OP_I32_EQ) &&
+         put_byte(s, OP_IF) && put_byte(s, TYPE_EMPTY) &&
+         i32_const(s, BLSAG_RING_MAX + 1u) && op2(s, OP_LOCAL_SET, loc_n) && op2(s, OP_BR, 2) &&
+         put_byte(s, OP_END) &&
+         op2(s, OP_LOCAL_GET, cur) && put_byte(s, OP_I32_WRAP_I64) &&
+         memarg(s, OP_I64_LOAD, 1) && op2(s, OP_LOCAL_SET, elem) &&
+         op2(s, OP_LOCAL_GET, elem) && put_byte(s, OP_I32_WRAP_I64) &&
+         memarg(s, OP_I64_LOAD, 1) && op2(s, OP_LOCAL_SET, coord) &&
+         cr_copy_u256_dyn(s, coord, loc_dst, 0u) &&
+         op2(s, OP_LOCAL_GET, elem) && put_byte(s, OP_I32_WRAP_I64) &&
+         memarg(s, OP_I64_LOAD, 2) && op2(s, OP_LOCAL_SET, coord) &&
+         cr_copy_u256_dyn(s, coord, loc_dst, 32u) &&
+         op2(s, OP_LOCAL_GET, loc_dst) && i32_const(s, 64) && put_byte(s, OP_I32_ADD) &&
+         op2(s, OP_LOCAL_SET, loc_dst) &&
+         op2(s, OP_LOCAL_GET, loc_n) && i32_const(s, 1) && put_byte(s, OP_I32_ADD) &&
+         op2(s, OP_LOCAL_SET, loc_n) &&
+         op2(s, OP_LOCAL_GET, cur) && put_byte(s, OP_I32_WRAP_I64) &&
+         memarg(s, OP_I64_LOAD, 2) && op2(s, OP_LOCAL_SET, cur) &&
+         op2(s, OP_BR, 0) &&
+         put_byte(s, OP_END) && put_byte(s, OP_END);
+}
+
+/* S6 U3: emit IR_STMT_CRYPTO (zero trap opcodes, optional --meter ticks).
+   Scratch locals (relative to s->base): i64 T..T+6, i32 T+7..T+10. */
+static int emit_crypto(Sink *s, const IrStmt *st, uint32_t t, unsigned depth) {
+  size_t k;
+  uint32_t fb = s->bn_fbase;
+  uint32_t mb = s->bn_mbase;
+  uint32_t loc_cur = t + 4u;
+  uint32_t loc_elem = t + 5u;
+  uint32_t loc_cell = t + 6u;
+  uint32_t loc_n = t + 7u;
+  uint32_t loc_idx = t + 8u;
+  uint32_t loc_dst = t + 9u;
+  uint32_t loc_ok = t + 10u;
+  int ok = 1;
+  /* Evaluate all arguments onto the Wasm operand stack first so nested
+     binary expressions (using T, T+1) cannot clobber earlier arguments. */
+  for (k = 0; k < st->field_count && ok; k++)
+    ok = emit_expr(s, st->fields[k], t, depth + 1u);
+  for (k = st->field_count; k > 0u && ok; k--)
+    ok = op2(s, OP_LOCAL_SET, t + (uint32_t)(k - 1u));
+  if (!ok) return 0;
+
+  switch (st->crypto_op) {
+    case IR_CRYPTO_HASH:
+      return (s->meter == 0u || meter_add(s, WB_COST_HASH)) &&
+             i32_const(s, 32) && op2(s, OP_CALL, FUNC_ALLOC) && op2(s, OP_LOCAL_SET, t + 2u) &&
+             op2(s, OP_LOCAL_GET, t + 2u) && put_byte(s, OP_I32_WRAP_I64) &&
+             op2(s, OP_LOCAL_GET, t) && put_byte(s, OP_I32_WRAP_I64) &&
+             op2(s, OP_LOCAL_GET, t + 1u) && put_byte(s, OP_I32_WRAP_I64) &&
+             op2(s, OP_CALL, fb + WB_FN_KECCAK_HASH2) &&
+             op2(s, OP_LOCAL_GET, t + 2u) && op2(s, OP_LOCAL_SET, st->local);
+
+    case IR_CRYPTO_G1_OF:
+      return (s->meter == 0u || meter_add(s, WB_COST_G1_OF)) &&
+             op2(s, OP_LOCAL_GET, t) && put_byte(s, OP_I32_WRAP_I64) &&
+             op2(s, OP_LOCAL_GET, t + 1u) && put_byte(s, OP_I32_WRAP_I64) &&
+             op2(s, OP_CALL, fb + WB_FN_BN254_ON_CURVE) &&
+             put_byte(s, OP_IF) && put_byte(s, TYPE_EMPTY) &&
+             i32_const(s, 24) && op2(s, OP_CALL, FUNC_ALLOC) && op2(s, OP_LOCAL_TEE, t + 2u) &&
+             put_byte(s, OP_I32_WRAP_I64) && i64_const(s, 0) && memarg(s, OP_I64_STORE, 0) &&
+             op2(s, OP_LOCAL_GET, t + 2u) && put_byte(s, OP_I32_WRAP_I64) &&
+             op2(s, OP_LOCAL_GET, t) && memarg(s, OP_I64_STORE, 1) &&
+             op2(s, OP_LOCAL_GET, t + 2u) && put_byte(s, OP_I32_WRAP_I64) &&
+             op2(s, OP_LOCAL_GET, t + 1u) && memarg(s, OP_I64_STORE, 2) &&
+             cr_alloc_some(s, t + 2u, st->local) &&
+             put_byte(s, OP_ELSE) &&
+             cr_alloc_none(s, st->local) &&
+             put_byte(s, OP_END);
+
+    case IR_CRYPTO_EC_ADD:
+      return cr_copy_g1_const(s, t, mb + WB_OFF_IO_A, t + 2u) &&
+             cr_copy_g1_const(s, t + 1u, mb + WB_OFF_IO_B, t + 2u) &&
+             (s->meter == 0u || meter_add(s, WB_COST_EC_ADD)) &&
+             i32_const(s, 64) && op2(s, OP_CALL, FUNC_ALLOC) && op2(s, OP_LOCAL_SET, t + 2u) &&
+             op2(s, OP_LOCAL_GET, t + 2u) && put_byte(s, OP_I32_WRAP_I64) &&
+             i32_const(s, mb + WB_OFF_IO_A) && i32_const(s, mb + WB_OFF_IO_B) &&
+             op2(s, OP_CALL, fb + WB_FN_BN254_ADD) &&
+             cr_alloc_g1_pair(s, t + 2u, st->local);
+
+    case IR_CRYPTO_EC_MUL:
+      return cr_copy_g1_const(s, t, mb + WB_OFF_IO_A, t + 2u) &&
+             (s->meter == 0u || meter_add(s, WB_COST_EC_MUL)) &&
+             i32_const(s, 64) && op2(s, OP_CALL, FUNC_ALLOC) && op2(s, OP_LOCAL_SET, t + 2u) &&
+             op2(s, OP_LOCAL_GET, t + 2u) && put_byte(s, OP_I32_WRAP_I64) &&
+             i32_const(s, mb + WB_OFF_IO_A) &&
+             op2(s, OP_LOCAL_GET, t + 1u) && put_byte(s, OP_I32_WRAP_I64) &&
+             op2(s, OP_CALL, fb + WB_FN_BN254_MUL) &&
+             cr_alloc_g1_pair(s, t + 2u, st->local);
+
+    case IR_CRYPTO_ZK_KEY:
+      return i32_const(s, mb + WB_OFF_IO_K) && op2(s, OP_LOCAL_GET, t) && memarg(s, OP_I64_STORE, 0) &&
+             i32_const(s, mb + WB_OFF_IO_K) && i64_const(s, 0) && memarg(s, OP_I64_STORE, 1) &&
+             i32_const(s, mb + WB_OFF_IO_K) && i64_const(s, 0) && memarg(s, OP_I64_STORE, 2) &&
+             i32_const(s, mb + WB_OFF_IO_K) && i64_const(s, 0) && memarg(s, OP_I64_STORE, 3) &&
+             (s->meter == 0u || meter_add(s, WB_COST_ZK_KEY)) &&
+             i32_const(s, 32) && op2(s, OP_CALL, FUNC_ALLOC) && op2(s, OP_LOCAL_SET, t + 2u) &&
+             op2(s, OP_LOCAL_GET, t + 2u) && put_byte(s, OP_I32_WRAP_I64) &&
+             i32_const(s, mb + WB_OFF_IO_K) &&
+             op2(s, OP_CALL, fb + WB_FN_BLSAG_KEY) &&
+             op2(s, OP_LOCAL_GET, t + 2u) && op2(s, OP_LOCAL_SET, st->local);
+
+    case IR_CRYPTO_ZK_HP_AT:
+      return cr_copy_g1_const(s, t, mb + WB_OFF_IO_A, t + 2u) &&
+             (s->meter == 0u || meter_add(s, WB_COST_ZK_HP_AT)) &&
+             i32_const(s, 64) && op2(s, OP_CALL, FUNC_ALLOC) && op2(s, OP_LOCAL_SET, t + 2u) &&
+             op2(s, OP_LOCAL_GET, t + 2u) && put_byte(s, OP_I32_WRAP_I64) &&
+             i32_const(s, mb + WB_OFF_IO_A) &&
+             op2(s, OP_LOCAL_GET, t + 1u) && put_byte(s, OP_I32_WRAP_I64) &&
+             op2(s, OP_CALL, fb + WB_FN_BN254_HP_AT) && put_byte(s, OP_DROP) &&
+             cr_alloc_g1_pair(s, t + 2u, st->local);
+
+    case IR_CRYPTO_ZK_SIGN_AT:
+      return cr_unpack_ring(s, t, t) &&
+             op2(s, OP_LOCAL_GET, loc_n) && put_byte(s, OP_I32_EQZ) &&
+             op2(s, OP_LOCAL_GET, loc_n) && i32_const(s, BLSAG_RING_MAX) && put_byte(s, OP_I32_GT_U) &&
+             put_byte(s, OP_I32_OR) &&
+             put_byte(s, OP_IF) && put_byte(s, TYPE_EMPTY) &&
+               cr_alloc_none(s, st->local) &&
+             put_byte(s, OP_ELSE) &&
+               (s->meter == 0u ||
+                (op2(s, OP_GLOBAL_GET, 1) && i64_const(s, WB_COST_SIGN_N1) && put_byte(s, OP_I64_ADD) &&
+                 op2(s, OP_LOCAL_GET, loc_n) && put_byte(s, OP_I64_EXTEND_I32_U) &&
+                 i64_const(s, 1) && put_byte(s, OP_I64_SUB) &&
+                 i64_const(s, WB_COST_SIGN_STEP) && put_byte(s, OP_I64_MUL) &&
+                 put_byte(s, OP_I64_ADD) && op2(s, OP_GLOBAL_SET, 1))) &&
+               i32_const(s, mb + WB_OFF_IO_SIG) &&
+               i32_const(s, mb + WB_OFF_IO_RING) &&
+               op2(s, OP_LOCAL_GET, loc_n) &&
+               op2(s, OP_LOCAL_GET, t + 1u) && put_byte(s, OP_I32_WRAP_I64) &&
+               op2(s, OP_LOCAL_GET, t + 2u) && put_byte(s, OP_I32_WRAP_I64) &&
+               op2(s, OP_LOCAL_GET, t + 3u) && put_byte(s, OP_I32_WRAP_I64) &&
+               op2(s, OP_CALL, fb + WB_FN_BLSAG_SIGN_AT) &&
+               put_byte(s, OP_I32_EQZ) &&
+               put_byte(s, OP_IF) && put_byte(s, TYPE_EMPTY) &&
+                 cr_alloc_none(s, st->local) &&
+               put_byte(s, OP_ELSE) &&
+                 cr_alloc_none(s, loc_cur) &&
+                 op2(s, OP_LOCAL_GET, loc_n) && i32_const(s, 3) && put_byte(s, OP_I32_ADD) &&
+                 op2(s, OP_LOCAL_SET, loc_idx) &&
+                 put_byte(s, OP_LOOP) && put_byte(s, TYPE_EMPTY) &&
+                   op2(s, OP_LOCAL_GET, loc_idx) && i32_const(s, 1) && put_byte(s, OP_I32_SUB) &&
+                   op2(s, OP_LOCAL_TEE, loc_idx) && i32_const(s, 5) && put_byte(s, OP_I32_SHL) &&
+                   i32_const(s, mb + WB_OFF_IO_SIG) && put_byte(s, OP_I32_ADD) &&
+                   op2(s, OP_LOCAL_SET, loc_dst) &&
+                   i32_const(s, 32) && op2(s, OP_CALL, FUNC_ALLOC) && op2(s, OP_LOCAL_SET, loc_elem) &&
+                   cr_copy_u256_from_i32(s, loc_dst, loc_elem) &&
+                   i32_const(s, 24) && op2(s, OP_CALL, FUNC_ALLOC) && op2(s, OP_LOCAL_TEE, loc_cell) &&
+                   put_byte(s, OP_I32_WRAP_I64) && i64_const(s, 1) && memarg(s, OP_I64_STORE, 0) &&
+                   op2(s, OP_LOCAL_GET, loc_cell) && put_byte(s, OP_I32_WRAP_I64) &&
+                   op2(s, OP_LOCAL_GET, loc_elem) && memarg(s, OP_I64_STORE, 1) &&
+                   op2(s, OP_LOCAL_GET, loc_cell) && put_byte(s, OP_I32_WRAP_I64) &&
+                   op2(s, OP_LOCAL_GET, loc_cur) && memarg(s, OP_I64_STORE, 2) &&
+                   op2(s, OP_LOCAL_GET, loc_cell) && op2(s, OP_LOCAL_SET, loc_cur) &&
+                   op2(s, OP_LOCAL_GET, loc_idx) && op2(s, OP_BR_IF, 0) &&
+                 put_byte(s, OP_END) &&
+                 cr_alloc_some(s, loc_cur, st->local) &&
+               put_byte(s, OP_END) &&
+             put_byte(s, OP_END);
+
+    case IR_CRYPTO_ZK_VERIFY_AT:
+      return i64_const(s, 0) && op2(s, OP_LOCAL_SET, st->local) &&
+             cr_unpack_ring(s, t, t) &&
+             op2(s, OP_LOCAL_GET, loc_n) && put_byte(s, OP_I32_EQZ) &&
+             op2(s, OP_LOCAL_GET, loc_n) && i32_const(s, BLSAG_RING_MAX) && put_byte(s, OP_I32_GT_U) &&
+             put_byte(s, OP_I32_OR) && put_byte(s, OP_I32_EQZ) &&
+             put_byte(s, OP_IF) && put_byte(s, TYPE_EMPTY) &&
+               op2(s, OP_LOCAL_GET, t + 3u) && op2(s, OP_LOCAL_SET, loc_cur) &&
+               i32_const(s, 0) && op2(s, OP_LOCAL_SET, loc_idx) &&
+               i32_const(s, mb + WB_OFF_IO_SIG) && op2(s, OP_LOCAL_SET, loc_dst) &&
+               i32_const(s, 1) && op2(s, OP_LOCAL_SET, loc_ok) &&
+               put_byte(s, OP_BLOCK) && put_byte(s, TYPE_EMPTY) &&
+               put_byte(s, OP_LOOP) && put_byte(s, TYPE_EMPTY) &&
+                 op2(s, OP_LOCAL_GET, loc_idx) && op2(s, OP_LOCAL_GET, loc_n) && i32_const(s, 3) &&
+                 put_byte(s, OP_I32_ADD) && put_byte(s, OP_I32_EQ) &&
+                 put_byte(s, OP_IF) && put_byte(s, TYPE_EMPTY) &&
+                   op2(s, OP_LOCAL_GET, loc_cur) && put_byte(s, OP_I32_WRAP_I64) &&
+                   memarg(s, OP_I64_LOAD, 0) && i64_const(s, 0) && put_byte(s, OP_I64_NE) &&
+                   put_byte(s, OP_IF) && put_byte(s, TYPE_EMPTY) &&
+                     i32_const(s, 0) && op2(s, OP_LOCAL_SET, loc_ok) &&
+                   put_byte(s, OP_END) &&
+                   op2(s, OP_BR, 2) &&
+                 put_byte(s, OP_END) &&
+                 op2(s, OP_LOCAL_GET, loc_cur) && put_byte(s, OP_I32_WRAP_I64) &&
+                 memarg(s, OP_I64_LOAD, 0) && put_byte(s, OP_I64_EQZ) &&
+                 put_byte(s, OP_IF) && put_byte(s, TYPE_EMPTY) &&
+                   i32_const(s, 0) && op2(s, OP_LOCAL_SET, loc_ok) &&
+                   op2(s, OP_BR, 2) &&
+                 put_byte(s, OP_END) &&
+                 op2(s, OP_LOCAL_GET, loc_cur) && put_byte(s, OP_I32_WRAP_I64) &&
+                 memarg(s, OP_I64_LOAD, 1) && op2(s, OP_LOCAL_SET, loc_elem) &&
+                 cr_copy_u256_dyn(s, loc_elem, loc_dst, 0u) &&
+                 op2(s, OP_LOCAL_GET, loc_dst) && i32_const(s, 32) && put_byte(s, OP_I32_ADD) &&
+                 op2(s, OP_LOCAL_SET, loc_dst) &&
+                 op2(s, OP_LOCAL_GET, loc_idx) && i32_const(s, 1) && put_byte(s, OP_I32_ADD) &&
+                 op2(s, OP_LOCAL_SET, loc_idx) &&
+                 op2(s, OP_LOCAL_GET, loc_cur) && put_byte(s, OP_I32_WRAP_I64) &&
+                 memarg(s, OP_I64_LOAD, 2) && op2(s, OP_LOCAL_SET, loc_cur) &&
+                 op2(s, OP_BR, 0) &&
+               put_byte(s, OP_END) && put_byte(s, OP_END) &&
+               op2(s, OP_LOCAL_GET, loc_ok) &&
+               put_byte(s, OP_IF) && put_byte(s, TYPE_EMPTY) &&
+                 (s->meter == 0u ||
+                  (op2(s, OP_GLOBAL_GET, 1) && i64_const(s, WB_COST_VERIFY_BASE) && put_byte(s, OP_I64_ADD) &&
+                   op2(s, OP_LOCAL_GET, loc_n) && put_byte(s, OP_I64_EXTEND_I32_U) &&
+                   i64_const(s, WB_COST_VERIFY_STEP) && put_byte(s, OP_I64_MUL) &&
+                   put_byte(s, OP_I64_ADD) && op2(s, OP_GLOBAL_SET, 1))) &&
+                 i32_const(s, mb + WB_OFF_IO_RING) &&
+                 op2(s, OP_LOCAL_GET, loc_n) &&
+                 op2(s, OP_LOCAL_GET, t + 1u) && put_byte(s, OP_I32_WRAP_I64) &&
+                 op2(s, OP_LOCAL_GET, t + 2u) && put_byte(s, OP_I32_WRAP_I64) &&
+                 i32_const(s, mb + WB_OFF_IO_SIG) &&
+                 op2(s, OP_CALL, fb + WB_FN_BLSAG_VERIFY_AT) &&
+                 i32_const(s, 1) && put_byte(s, OP_I32_EQ) &&
+                 put_byte(s, OP_I64_EXTEND_I32_U) && op2(s, OP_LOCAL_SET, st->local) &&
+               put_byte(s, OP_END) &&
+             put_byte(s, OP_END);
+  }
+  return 0;
+}
+
 static int emit_stmt(Sink *s, const IrStmt *st, uint32_t t, unsigned depth) {
   if (depth > WASM_DEPTH_MAX) return deep(s);
   switch (st->kind) {
@@ -368,13 +696,13 @@ static int emit_stmt(Sink *s, const IrStmt *st, uint32_t t, unsigned depth) {
          result gives the status as fields[0] */
       return (st->field_count == 0u ? i64_const(s, WASM_OK) : emit_expr(s, st->fields[0], t, depth)) &&
              emit_expr(s, st->expr, t, depth + 1u) && put_byte(s, OP_RETURN);
+    case IR_STMT_CRYPTO:
+      return emit_crypto(s, st, t, depth);
+    case IR_STMT_STORE:
+      return emit_expr(s, st->expr, t, depth + 1u) && put_byte(s, OP_I32_WRAP_I64) &&
+             emit_expr(s, st->fields[0], t, depth + 1u) && memarg(s, OP_I64_STORE, st->local);
   }
   return 0;
-}
-
-/* S4 U2 (D5): $steps := $steps + N (global 1). i64.add wraps: no trap (R1). */
-static int meter_add(Sink *s, uint64_t n) {
-  return op2(s, OP_GLOBAL_GET, 1) && i64_const(s, n) && put_byte(s, OP_I64_ADD) && op2(s, OP_GLOBAL_SET, 1);
 }
 
 /* S4 U2 (D5): with the meter, 1 before each statement (the unit of U1 D2). */
@@ -468,15 +796,18 @@ static int part_entry(Sink *s, const void *arg) {
   uint32_t t = fn->local_count;
   uint32_t width = wasm_width(fn);
   uint32_t base = width == fn->param_count ? 0u : width;
-  uint64_t locals = (uint64_t)(base == 0u ? fn->local_count - fn->param_count : fn->local_count) + 3u;
+  uint64_t locals = (uint64_t)(base == 0u ? fn->local_count - fn->param_count : fn->local_count) +
+                    (s->uses_bn254 ? 7u : 3u);
   uint32_t w = 0;
   size_t k;
   int ok;
   s->base = 0;
   /* S4 U2 (D4, Q-S4-U2-1 (a)): with the meter, the first code sets $steps to
      1 + P, before the heap reset and the parameter guards. S4 U3a (D4): then
-     the budget test, before the heap reset. */
-  ok = put_uleb(s, 1) && put_uleb(s, locals) && put_byte(s, TYPE_I64) &&
+     the budget test, before the heap reset. S6 U3: when uses_bn254, add +4 i64
+     and 4 i32 scratch locals (plain/gov-only modules stay byte-identical). */
+  ok = put_uleb(s, s->uses_bn254 ? 2u : 1u) && put_uleb(s, locals) && put_byte(s, TYPE_I64) &&
+       (!s->uses_bn254 || (put_uleb(s, 4) && put_byte(s, TYPE_I32))) &&
        (s->meter == 0u || (i64_const(s, 1u + (uint64_t)fn->param_count) && op2(s, OP_GLOBAL_SET, 1))) &&
        budget_test(s, fn->steps) && i64_const(s, s->heap_base) && op2(s, OP_GLOBAL_SET, 0);
   for (k = 0; k < fn->param_count && ok; k++) {
@@ -495,9 +826,32 @@ static int part_entry(Sink *s, const void *arg) {
   return ok;
 }
 
-/* S5 U4c (D3): per-call heap starts at WF_AM_HEAP (13992) when governed, else 0. */
+/* S5 U4c (D3), S6 U3: unified linear-memory bases for plain / gov / bn254 / gov+bn254. */
+static uint32_t wf_mem_base(const IrProgram *prog) {
+  return prog->heap_base != 0u ? (uint32_t)WF_AM_MEM_BASE : 0u;
+}
+
+static uint32_t bn_mem_base(const IrProgram *prog) {
+  return prog->heap_base != 0u ? (uint32_t)WF_AM_HEAP : (uint32_t)WF_MEM_BYTES;
+}
+
 static uint64_t heap_start(const IrProgram *prog) {
-  return prog->heap_base == 0u ? 0u : (uint64_t)WF_AM_HEAP;
+  int gov = prog->heap_base != 0u;
+  int bn = prog->uses_bn254 != 0;
+  if (prog->stateful) return prog->state_base + prog->state_bytes;
+  if (gov && bn) return (uint64_t)WF_AM_HEAP + (uint64_t)WB_MEM_BYTES;
+  if (gov) return (uint64_t)WF_AM_HEAP;
+  if (bn) return (uint64_t)WF_MEM_BYTES + (uint64_t)WB_MEM_BYTES;
+  return 0u;
+}
+
+static int name_clashes(const IrProgram *prog, const char *name) {
+  size_t i;
+  for (i = 0; i < prog->func_count; i++) {
+    if (strcmp(prog->funcs[i].name, name) == 0)
+      return 1;
+  }
+  return 0;
 }
 
 static int amend_clashes(const IrProgram *prog) {
@@ -844,10 +1198,15 @@ static int part_amend(Sink *s, const void *arg) {
 static int part_types(Sink *s, const void *arg) {
   const IrProgram *prog = arg;
   int gov = prog->heap_base != 0u;
+  int bn = prog->uses_bn254 != 0;
+  int need_wf = gov || bn;
+  uint64_t extra = (need_wf ? (uint64_t)WF_FUNC_COUNT : 0u) +
+                   (gov ? 1u : 0u) +
+                   (bn ? (uint64_t)WB_FUNC_COUNT : 0u);
   size_t i;
   size_t k;
   /* S4 U3a (D1): type 0 is the import () -> i64, type 1 the allocator. */
-  int ok = put_uleb(s, 2u + prog->func_count + (gov ? (uint64_t)WF_FUNC_COUNT + 1u : 0u)) &&
+  int ok = put_uleb(s, 2u + prog->func_count + extra) &&
            put_byte(s, TYPE_FUNC) && put_uleb(s, 0) && put_uleb(s, 1) && put_byte(s, TYPE_I64) &&
            put_byte(s, TYPE_FUNC) && put_uleb(s, 1) && put_byte(s, TYPE_I32) && put_uleb(s, 1) &&
            put_byte(s, TYPE_I64);
@@ -856,12 +1215,19 @@ static int part_types(Sink *s, const void *arg) {
     for (k = 0; k < wasm_width(&prog->funcs[i]) && ok; k++) ok = put_byte(s, TYPE_I64);
     ok = ok && put_uleb(s, 2) && put_byte(s, TYPE_I64) && put_byte(s, TYPE_I64);
   }
-  if (gov && ok) {
-    unsigned char tbuf[256];
+  if (need_wf && ok) {
+    unsigned char tbuf[512];
     WfBuf wb = {tbuf, 0, sizeof tbuf, 1};
-    ok = wf_types(&wb) && put_bytes_raw(s, wb.p, wb.len) &&
-         put_byte(s, TYPE_FUNC) && put_uleb(s, 0) && put_uleb(s, 2) &&
+    ok = wf_types(&wb) && put_bytes_raw(s, wb.p, wb.len);
+  }
+  if (gov && ok) {
+    ok = put_byte(s, TYPE_FUNC) && put_uleb(s, 0) && put_uleb(s, 2) &&
          put_byte(s, TYPE_I64) && put_byte(s, TYPE_I64);
+  }
+  if (bn && ok) {
+    unsigned char tbuf[512];
+    WfBuf wb = {tbuf, 0, sizeof tbuf, 1};
+    ok = wb_types(&wb) && put_bytes_raw(s, wb.p, wb.len);
   }
   return ok;
 }
@@ -875,14 +1241,25 @@ static int part_imports(Sink *s, const void *arg) {
 static int part_functions(Sink *s, const void *arg) {
   const IrProgram *prog = arg;
   int gov = prog->heap_base != 0u;
+  int bn = prog->uses_bn254 != 0;
+  int need_wf = gov || bn;
+  uint64_t extra = (need_wf ? (uint64_t)WF_FUNC_COUNT : 0u) +
+                   (gov ? 1u : 0u) +
+                   (bn ? (uint64_t)WB_FUNC_COUNT : 0u);
+  unsigned t0 = 2u + (unsigned)prog->func_count;
+  unsigned k;
   size_t i;
-  int ok = put_uleb(s, 1u + prog->func_count + (gov ? (uint64_t)WF_FUNC_COUNT + 1u : 0u));
+  int ok = put_uleb(s, 1u + prog->func_count + extra);
   for (i = 0; i <= prog->func_count && ok; i++) ok = put_uleb(s, FUNC_ALLOC + i); /* S4 U3a: function I, type I */
-  if (gov && ok) {
-    unsigned t0 = 2u + (unsigned)prog->func_count;
-    unsigned k;
+  if (need_wf && ok) {
     for (k = 0; k < WF_FUNC_COUNT && ok; k++) ok = put_uleb(s, wf_func_type(k, t0));
-    ok = ok && put_uleb(s, t0 + (unsigned)WF_FUNC_COUNT);
+  }
+  if (gov && ok) {
+    ok = put_uleb(s, t0 + (unsigned)WF_FUNC_COUNT);
+  }
+  if (bn && ok) {
+    unsigned bt0 = t0 + (unsigned)WF_FUNC_COUNT + (gov ? 1u : 0u);
+    for (k = 0; k < WB_FUNC_COUNT && ok; k++) ok = put_uleb(s, wb_func_type(k, bt0));
   }
   return ok;
 }
@@ -911,13 +1288,20 @@ static int put_global(Sink *s, unsigned mut, uint64_t value) {
 static int part_global(Sink *s, const void *arg) {
   const IrProgram *prog = arg;
   int gov = prog->heap_base != 0u;
+  int st = prog->stateful != 0;
   size_t i;
-  int ok = put_uleb(s, 1u + s->meter + prog->func_count + (gov ? 2u : 0u)) &&
+  int ok = put_uleb(s, 1u + s->meter + prog->func_count + (gov ? 2u : 0u) + (st ? 2u : 0u)) &&
            put_global(s, 1, 0) && (s->meter == 0u || put_global(s, 1, 0));
   for (i = 0; i < prog->func_count && ok; i++) ok = put_global(s, 0, prog->funcs[i].steps);
   if (gov && ok) {
     ok = put_global(s, 0, WF_AMEND_COST) &&
          put_byte(s, TYPE_I32) && put_byte(s, 0) && i32_const(s, WF_AM_BUF) && put_byte(s, OP_END);
+  }
+  if (st && ok) {
+    ok = put_byte(s, TYPE_I32) && put_byte(s, 0) && i32_const(s, (uint32_t)prog->state_base) &&
+         put_byte(s, OP_END) &&
+         put_byte(s, TYPE_I32) && put_byte(s, 0) &&
+         i32_const(s, (uint32_t)(prog->state_base + CONTRACT_ENV_BYTES)) && put_byte(s, OP_END);
   }
   return ok;
 }
@@ -926,10 +1310,12 @@ static int part_exports(Sink *s, const void *arg) {
   const IrProgram *prog = arg;
   const char *memory_name = "memory";
   int gov = prog->heap_base != 0u;
+  int st = prog->stateful != 0;
   size_t i;
   /* S4 U2 (D3): + `$steps`. S4 U4 (Q-S4-2 (a)): + `NAME$cost` per entry.
-     S5 U4c (D5): + `amend`, `amend_buf`, `amend$cost` when governed. */
-  int ok = put_uleb(s, 2u * prog->func_count + 1u + s->meter + (gov ? 3u : 0u));
+     S5 U4c (D5): + `amend`, `amend_buf`, `amend$cost` when governed.
+     S6 U5 (D4): + `env_buf`, `out_buf` when stateful. */
+  int ok = put_uleb(s, 2u * prog->func_count + 1u + s->meter + (gov ? 3u : 0u) + (st ? 2u : 0u));
   for (i = 0; i < prog->func_count && ok; i++) {
     const char *name = prog->funcs[i].name;
     /* '$' cannot occur in a source identifier. */
@@ -953,47 +1339,88 @@ static int part_exports(Sink *s, const void *arg) {
          put_name(s, clash ? "$amend$cost" : "amend$cost") && put_byte(s, 3) &&
          put_uleb(s, g_ac);
   }
+  if (st && ok) {
+    uint64_t g_env = 1u + (uint64_t)s->meter + (uint64_t)prog->func_count + (gov ? 2u : 0u);
+    const char *env_name = name_clashes(prog, "env_buf") ? "$env_buf" : "env_buf";
+    const char *out_name = name_clashes(prog, "out_buf") ? "$out_buf" : "out_buf";
+    ok = put_name(s, env_name) && put_byte(s, 3) && put_uleb(s, g_env) &&
+         put_name(s, out_name) && put_byte(s, 3) && put_uleb(s, g_env + 1u);
+  }
   return ok;
 }
 
 static int part_code(Sink *s, const void *arg) {
   const IrProgram *prog = arg;
   int gov = prog->heap_base != 0u;
+  int bn = prog->uses_bn254 != 0;
+  int need_wf = gov || bn;
+  uint64_t extra = (need_wf ? (uint64_t)WF_FUNC_COUNT : 0u) +
+                   (gov ? 1u : 0u) +
+                   (bn ? (uint64_t)WB_FUNC_COUNT : 0u);
   size_t i;
-  int ok = put_uleb(s, 1u + prog->func_count + (gov ? (uint64_t)WF_FUNC_COUNT + 1u : 0u)) &&
-           sized(s, part_alloc, NULL);
+  int ok = put_uleb(s, 1u + prog->func_count + extra) && sized(s, part_alloc, NULL);
   for (i = 0; i < prog->func_count && ok; i++) ok = sized(s, part_entry, &prog->funcs[i]);
-  if (gov && ok) {
+  if (need_wf && ok) {
     unsigned char *cbuf = malloc(65536u);
     if (cbuf == NULL) {
-      fputs("langc: OOM: cannot allocate the FROST verifier code buffer\n", s->err);
+      fputs("langc: OOM: cannot allocate the crypto code buffer\n", s->err);
       return 0;
     }
     {
       WfBuf wb = {cbuf, 0, 65536u, 1};
       uint32_t fb = (uint32_t)(FUNC_ENTRY + prog->func_count);
       uint32_t tb = (uint32_t)(2u + prog->func_count);
-      int built = wf_code(&wb, fb, tb, (uint32_t)WF_AM_MEM_BASE);
+      int built = wf_code(&wb, fb, tb, wf_mem_base(prog));
       if (!built)
         fputs("langc: INTERNAL: the FROST verifier code does not fit in 65536 bytes\n", s->err);
       ok = built && put_bytes_raw(s, wb.p, wb.len);
     }
+    if (gov && ok) ok = sized(s, part_amend, prog);
+    if (bn && ok) {
+      WfBuf bb = {cbuf, 0, 65536u, 1};
+      uint32_t wf_fb = (uint32_t)(FUNC_ENTRY + prog->func_count);
+      uint32_t bn_fb = wf_fb + (uint32_t)WF_FUNC_COUNT + (gov ? 1u : 0u);
+      int built = wb_code(&bb, bn_fb, wf_fb, wf_mem_base(prog), bn_mem_base(prog));
+      if (!built)
+        fputs("langc: INTERNAL: the BN254 crypto code does not fit in 65536 bytes\n", s->err);
+      ok = built && put_bytes_raw(s, bb.p, bb.len);
+    }
     free(cbuf);
-    ok = ok && sized(s, part_amend, prog);
   }
   return ok;
 }
 
-/* S5 U4a (D6), U4c (D4): Section 11 active data segment at offset 0 of memory 0
-   holding slot bytes followed by wf_data blob. No DataCount section (id 12). */
+/* S5 U4a (D6), U4c (D4), S6 U3: Section 11 active data segments (no DataCount id 12).
+   Segment 0 at offset 0 holds optional gov slot followed by wf_data; when
+   uses_bn254, segment 1 at bn_mem_base holds wb_data. */
 static int part_data(Sink *s, const void *arg) {
   const IrProgram *prog = arg;
-  unsigned char blob[WF_DATA_BYTES];
+  int gov = prog->heap_base != 0u;
+  int bn = prog->uses_bn254 != 0;
+  int st = prog->stateful != 0;
+  int need_wf = gov || bn;
+  unsigned char wf_blob[WF_DATA_BYTES];
+  unsigned char bn_blob[WB_DATA_BYTES];
+  uint64_t segs = (need_wf ? (bn ? 2u : 1u) : 0u) + (st ? 1u : 0u);
   uint64_t i;
-  int ok = wf_data(blob) && put_uleb(s, 1) && put_byte(s, 0) && i32_const(s, 0) &&
-           put_byte(s, OP_END) && put_uleb(s, prog->heap_base + (uint64_t)WF_DATA_BYTES);
-  for (i = 0; i < prog->heap_base && ok; i++) ok = put_byte(s, prog->data[i]);
-  return ok && put_bytes_raw(s, blob, sizeof blob);
+  int ok = put_uleb(s, segs);
+  if (need_wf && ok) {
+    ok = wf_data(wf_blob) && put_byte(s, 0) && i32_const(s, 0) && put_byte(s, OP_END) &&
+         put_uleb(s, prog->heap_base + (uint64_t)WF_DATA_BYTES);
+    for (i = 0; i < prog->heap_base && ok; i++) ok = put_byte(s, prog->data[i]);
+    ok = ok && put_bytes_raw(s, wf_blob, sizeof wf_blob);
+  }
+  if (bn && ok) {
+    ok = wb_data(bn_blob) && put_byte(s, 0) && i32_const(s, bn_mem_base(prog)) &&
+         put_byte(s, OP_END) && put_uleb(s, WB_DATA_BYTES) &&
+         put_bytes_raw(s, bn_blob, sizeof bn_blob);
+  }
+  if (st && ok) {
+    ok = put_byte(s, 0) && i32_const(s, (uint32_t)prog->state_data_base) &&
+         put_byte(s, OP_END) && put_uleb(s, prog->state_data_bytes) &&
+         put_bytes_raw(s, prog->state_data, (size_t)prog->state_data_bytes);
+  }
+  return ok;
 }
 
 int target_abi_line(const IrFunc *fn, FILE *out, FILE *err) {
@@ -1006,7 +1433,11 @@ int target_abi_line(const IrFunc *fn, FILE *out, FILE *err) {
    part is the module bytes with the meter (global 1, `$steps`, the meter code). */
 int target_write(const IrProgram *prog, TargetPart part, FILE *out, FILE *err) {
   static const unsigned char header[8] = {0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
-  Sink s = {out, 0, err, 0, part == TARGET_PART_METER ? 1u : 0u, heap_start(prog)};
+  int gov = prog->heap_base != 0u;
+  int bn = prog->uses_bn254 != 0;
+  uint32_t bn_fb = (uint32_t)(FUNC_ENTRY + prog->func_count + WF_FUNC_COUNT + (gov ? 1u : 0u));
+  Sink s = {out, 0, err, 0, part == TARGET_PART_METER ? 1u : 0u, heap_start(prog),
+            bn ? bn_fb : 0u, bn ? bn_mem_base(prog) : 0u, bn};
   size_t i;
   int ok = 1;
   for (i = 0; i < sizeof header && ok; i++) ok = put_byte(&s, header[i]);
@@ -1014,7 +1445,7 @@ int target_write(const IrProgram *prog, TargetPart part, FILE *out, FILE *err) {
        section(&s, SECTION_FUNCTION, part_functions, prog) &&
        section(&s, SECTION_MEMORY, part_memory, prog) && section(&s, SECTION_GLOBAL, part_global, prog) &&
        section(&s, SECTION_EXPORT, part_exports, prog) && section(&s, SECTION_CODE, part_code, prog) &&
-       (prog->heap_base == 0u || section(&s, SECTION_DATA, part_data, prog));
+       ((!gov && !bn && !prog->stateful) || section(&s, SECTION_DATA, part_data, prog));
   if (!ok && ferror(out)) fputs("langc: IO: -: cannot write the wasm module\n", err);
   return ok;
 }

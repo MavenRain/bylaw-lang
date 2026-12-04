@@ -63,7 +63,9 @@ Flag eliminator `flagIf b yes no`. `Type 0 : Type 1` is the universe
 chain. `Sigma (x : A) B` and `(x : A) * B` are dependent pairs. The
 governance readers are `govEpoch`, `govRuleset` and `govParam`, and
 the governance keywords are `constitution` and `amendment` (S5, see
-Governance).
+Governance). The contract keywords are `state`, `event` and `rules`
+(with `state State` and `def init : State` marking a stateful contract
+in S6; see Stateful contracts).
 `FORMERS.md` gives the status of each former.
 
 The compiler enforces these rules:
@@ -99,12 +101,16 @@ build/langc frost SUBCMD [ARGS...]
 - `ir` prints the first-order IR. It has one `func` for each entry.
 - `cost` prints `NAME steps=S heap=H depth=D` for each entry (`S` at
   most `IR_COST_LIMIT` = 2^32 IR steps, `H` at most `IR_HEAP_LIMIT` =
-  2^30 bytes, call depth `D = 1`; Q-S4-1 (a), Q-S4-2 (a)). An entry
+  2^30 bytes; Q-S4-1 (a), Q-S4-2 (a)). The call depth `D` is 1, or the
+  exact static depth of the crypto core calls of the entry (S6 U3).
+  An entry
   with no constant heap or steps bound, or above a limit, refuses with
   `REFUSE_LOWER`. For a governed program, `cost` also prints `amend
   steps=13406 heap=0 depth=6` (`$amend` when an entry has the name
   `amend` or `amend_buf`).
-- `abi` prints the name of each entry, one for each line.
+- `abi` prints the name of each IR entry, one for each line (omitting
+  the non-IR `amend` export, and for a stateful contract printing only
+  its contract entries).
 - `build` writes the Wasm module to `OUT`. On this target, `--runtime`
   gives the same bytes. `--meter` adds the exported mutable `i64`
   global `$steps` and counts the IR steps of each call; plain builds
@@ -137,7 +143,9 @@ source name cannot contain `$`; Q-S4-2 (a)). The module exports its
 memory as `memory`, or `$memory` if an entry is named `memory`, and with
 `--meter` exports the mutable `i64` global `$steps`. A `Nat` or `Flag`
 parameter is an `i64`. A `U256` or `Addr` parameter is four `i64`
-parameters, limb 0 first. Other definitions are not exported.
+parameters, limb 0 first. Other definitions are not exported. For a
+stateful contract (`state State` and `def init : State`), see section
+Stateful contracts.
 
 Each entry has two `i64` results: the status and the value. Status 0 is
 `ok`, and the value is the result (for `Entry A`, `ok v` gives `(0, v)`).
@@ -225,6 +233,57 @@ code (`src/wasm_frost.c`). `test/run-wasm.mjs --amend MODULE ROWS
 verifier vectors on the standalone verifier module that `build/fronttool
 --frost-wasm DIR` writes.
 
+## Stateful contracts
+
+A program that declares `state State` and `def init : State` is a
+stateful contract (S6 U5, opt-in). Its contract entries have the shape
+`(env : Env) -> (s : State) -> Scalar... -> R`, where `R` is a scalar,
+`Entry Scalar` (a view) or `Entry (Prod State (List Out))` (a hook). The
+module exports only these entries (and `amend` when governed); the other
+definitions stay private. `langc abi` prints the IR entry names only.
+
+One layout holds the governance slot, the bn254 scratch and the state.
+The state starts at `S`, the first 8-byte boundary after the bn254
+scratch (`S = 22624` for `examples/erc3643.lang`):
+
+| Bytes | Content |
+|---|---|
+| `S` to `S + 103` | `env_buf`: `now`, `block[4]`, `caller[4]`, `self[4]` (104 bytes) |
+| `S + 104` to `S + 8551` | `out_buf`: `OUT_CAP = 16` records of `OUT_REC = 528` bytes, `[tag, field_count, f0(4)..f15(4)]` |
+| from `S + 8552` | the `State` slot: 8 bytes for each `Nat` or `Flag` field, 32 bytes for each `U256` or `Addr` field, then an 8-byte commit serial |
+| after the slot | one persistent table of `8 + 64 * 72 = 4616` bytes for each `Map K V` field (`MAP_CAP = 64`) |
+
+The reference module uses four fixed Wasm pages (`initial=4 max=4`).
+The heap of each call starts after the last table (77376 for
+`examples/erc3643.lang`). A Section 11 data segment (segment 2 in a governed crypto contract like
+`examples/erc3643.lang`, segment 0 or 1 otherwise) writes the serialized
+`def init : State` and initial map tables starting at the `State` slot
+(31176, 46200 bytes for `examples/erc3643.lang`). The immutable `i32`
+globals `env_buf` and `out_buf` (with `$`-clash naming) are exported
+after `amend$cost`.
+
+A `Map K V` handle is `0` (empty), `addr + 1` (a scratch overlay node)
+or `j + 2` (persistent table j). A miss in the overlay probes the table
+of 64 entries and copies a word hit to a fresh 32-byte scratch block.
+A hook that moves a map between fields snapshots the source table in
+scratch before writing any table.
+
+A hook that returns `ok (s', outs)` commits in one step. First it checks
+that `outs` has at most 16 records (else `(1, 65)`, `OUT_FULL`) and that
+each map has at most 64 non-zero live keys (else `(1, 64)`, `MAP_FULL`);
+a refusal writes nothing. Then it runs the map deletions before the
+upserts, writes the scalars of `s'` and the serial, writes the `Out`
+records to `out_buf` and returns `(0, N)` for N events. A view, a
+refused hook and an underfunded hook leave persistent memory
+byte-identical, and each result is equal to the `langc eval` result.
+
+`examples/erc3643.lang` is the governed reference module. It exports
+the 8 entries of `docs/PLAN.md` section 5, reads `govParam 0` to `4`
+(`pCapN`, `pCapCN`, `pLockD`, `pRegD`, `bound`) and `govRuleset`, and
+has 0 obligations and 0 trap sites. `test/run-wasm.mjs --erc3643` runs
+its 104-step scenario (`test/erc3643/rows.txt`) on the plain and
+`--meter` modules.
+
 ## Compilation
 
 Compilation is partial evaluation. The compiler normalizes the body of
@@ -237,10 +296,9 @@ programs outside the first-order Wasm subset with a HOST-LIMIT code
 
 - `REFUSE_RUNTIME_CLOSURE`: a function value must exist at run time.
 - `REFUSE_RUNTIME_TREE`: a fold walks a tree that exists only at run time.
-- `REFUSE_ENTRY`: an `Entry` value exists at run time outside the result
-  of an entry (Q-S4-5 (a)).
-- `REFUSE_WORD` (G1, `hash`, EC and zk operations until S6), `REFUSE_MAP`
-  (run-time `Map`) and `REFUSE_ELIM` (`elim` on a run-time value).
+- `REFUSE_ELIM` (`elim` on a run-time value). Run-time `entry`, bounded
+  `Map K V` and the G1, `hash`, EC and zk operations lower to Wasm (S6;
+  type-check `REFUSE_MAP` stays for invalid key or value types).
 
 ## No traps (rule R1)
 
@@ -286,7 +344,9 @@ Decision record: the repository owner ruled rule R1 and the S3 lowering
   `$steps` to `1 + P` and adds 1 before each IR statement. Next, it
   calls `env.budget_left`; if the unsigned result is less than B, it
   returns `(2, B)` (`Underfunded B`, Q-S3-13). Then it sets the heap
-  pointer to 0, so each call starts with an empty heap, and decodes each
+  pointer to 0 (or to the static heap start for governed, crypto or
+  stateful modules), so each call starts with an empty scratch heap, and
+  decodes each
   argument: a `Flag` larger than 1 or an `Addr` larger than 2^160 - 1
   gives status 1 and its 1-based position.
 - A word is 8 bytes. A heap block holds the tag in word 0 and field K in
@@ -294,15 +354,25 @@ Decision record: the repository owner ruled rule R1 and the S3 lowering
 - A tag switch is nested blocks and `br_table`. The default label is the
   last arm, so no tag value traps. Each function body ends with `return`,
   with no filler.
-- A governed module (S5) puts Section 11 active data segment 0 (3096
-  bytes) at address 0. Bytes 0 to 2231 are the governance slot: the
-  active epoch, rule set, threshold, group key and parameters. Bytes
-  2232 to 9271 hold the verifier constants (the first 864 bytes, from
-  the data segment) and the verifier scratch. Bytes 9272 to 11495 are
-  the `amend` packet (`amend_buf`), and bytes 11496 to 13991 are the
-  `amend` hash buffers. The heap of each call starts at 13992, so the
-  slot stays between calls. After the entry functions come the 21
-  verifier functions and `amend`. Only `amend` writes the slot.
+- A governed-only module (S5, no BN254 crypto and no state) puts
+  Section 11 active data segment 0 (3096 bytes) at address 0. Bytes 0
+  to 2231 are the governance slot: the active epoch, rule set,
+  threshold, group key and parameters. Bytes 2232 to 9271 hold the
+  verifier constants (the first 864 bytes, from the data segment) and
+  the verifier scratch. Bytes 9272 to 11495 are the `amend` packet
+  (`amend_buf`), and bytes 11496 to 13991 are the `amend` hash buffers.
+  The heap of each call starts at 13992, so the slot stays between
+  calls. After the entry functions come the 21 verifier functions and
+  `amend`. Only `amend` writes the slot.
+- A module that lowers any G1, `hash`, EC or zk operation (S6,
+  `src/wasm_bn254.c`) embeds the shared `fe_*`/`ec0_*` and 17-function
+  Keccak-256, BN254 G1 and bLSAG core with its 688-byte Section 11
+  constants segment (at 7040 without governance, heap at 15672; or at
+  13992 after governance, heap at 22624). Standalone vectors run via
+  `build/fronttool --bn254-wasm DIR` and `test/run-wasm.mjs --bn254`.
+  For the unified governed, crypto and stateful layout (state region at
+  `S = 22624` and per-call heap at 77376 for `examples/erc3643.lang`),
+  see section Stateful contracts.
 
 ## Domain slot
 
@@ -316,15 +386,15 @@ how to replace the sample domain.
 
 | Line | What the gate does |
 |---|---|
-| `examples: 10 checked, 0 failed` | `langc check` accepts each `examples/*.lang` file |
+| `examples: 11 checked, 0 failed` | `langc check` accepts each `examples/*.lang` file |
 | `parse refusals: 9 checked` | each `test/parse` file fails with the code in `test/parse/expect.txt`; one file has 1100 nested parentheses |
 | `check refusals: 61 checked` | each `test/check` mutant fails with the code in `test/check/expect.txt`; the `TYPE_REFL` message shows both normal forms |
 | `evals: 41 checked` | `langc eval` gives each result in `test/eval/expect.txt` |
 | `obligations: 9 files checked` | each file of the obligation rows gives the obligations that the gate expects (S2) |
 | `restrict: 10 checked` | `langc check` accepts each restrict-lang copy in `test/restrict` |
 | `restrict evals: 75 checked` | `langc eval` gives each result in `test/restrict/expect.txt` |
-| `ir: 10 lowered` | `langc ir` lowers each example, with one `func` for each `abi` line |
-| `wasm: 14 modules valid` | `langc build` writes a module for each example and for `test/ir/spine.lang`, `test/ir/lazy.lang`, `test/ir/proof-trap.lang` and `test/ir/words.lang`; `wasm-validate` and `wasm-objdump -x` accept it |
+| `ir: 11 lowered` | `langc ir` lowers each example, with one `func` for each `abi` line |
+| `wasm: 14 modules valid` | `langc build` writes a module for each of the 10 non-stateful examples and for `test/ir/spine.lang`, `test/ir/lazy.lang`, `test/ir/proof-trap.lang` and `test/ir/words.lang`; `wasm-validate` and `wasm-objdump -x` accept it (`examples/erc3643.lang` is validated in `erc3643 wasm`) |
 | `differential: 1679 cases, 0 mismatches` | node runs each entry on the grid of `test/grid.awk`; each result is equal to the `langc eval` result |
 | `scan: 14 modules compared, 0 trap sites` | `langc scan` finds no trap opcode in the code section of each module (`test/scan/expect.txt`) |
 | `decode: 13 rows checked` | node calls entries with a bad argument; each call gives status 1 and the position of the argument (Q-S3-13) |
@@ -338,12 +408,16 @@ how to replace the sample domain.
 | `governance: 16 chains checked, 11 bad chains refused` | `langc check` and `langc eval` accept the 5 good chains of `test/gov/`; the 11 bad chains refuse with `REFUSE_GOV` (Q-S5-1 (a), Q-S5-5 (a)) |
 | `gov wasm: 6 modules, 34 cases, 0 mismatches, 0 over bound` | node runs the governance readers of 6 governed modules, plain and `--meter`, against `langc eval`, and checks `amend$cost` (Q-S5-3 (a)) |
 | `frost wasm: 26 vectors checked, 11 refusals, 0 mismatches` | `test/run-wasm.mjs --frost` runs the RFC 9591 vectors and the tamper rows on the standalone zero-trap Wasm verifier; each result matches the expected result |
+| `bn254 wasm: 81 vectors checked, 23 refusals, 0 mismatches` | `test/run-wasm.mjs --bn254` runs the Keccak-256, BN254 G1 and bLSAG vectors on the standalone module that `build/fronttool --bn254-wasm DIR` writes (`src/wasm_bn254.c`) |
 | `amend: 15 rows checked, 11 refusals, 0 mismatches, 0 over bound` | `test/run-wasm.mjs --amend` runs each row of `test/gov/amend/amend-rows.txt` on the module of `test/gov/ok-genesis.lang`, plain and `--meter`, and checks the status and the step bound 13406 (Q-S5-2 (a)) |
+| `crypto wasm: 5 modules, 236 cases, 0 mismatches, 0 over bound` | node runs the crypto entries of `test/ir/crypto.lang`, `test/ir/zk-wasm.lang`, `test/restrict/hash.lang`, `test/restrict/bn254.lang` and `test/restrict/zk.lang` on the plain and `--meter` modules; each result is equal to the `langc eval` result, and `--costs` checks each `NAME$cost` export (S6 U3) |
+| `map wasm: 3 modules, 457 cases, 0 mismatches, 0 over bound` | node runs the entries of `test/ir/entry.lang`, `test/ir/maps.lang` and `test/restrict/maps.lang` on the plain and `--meter` modules; each result is equal to the `langc eval` result (S6 U4) |
+| `erc3643 wasm: 104 steps checked, 15 refusals, 0 mismatches, 0 over bound` | `test/run-wasm.mjs --erc3643` runs the 104-step scenario of `test/erc3643/rows.txt` (live FROST `amend`, bLSAG register, `Broken` forced transfer) on the plain and `--meter` modules of `examples/erc3643.lang`; each step is equal to the `langc eval` result (S6 U5) |
 | `gate: 0 failures` | the sum of all failures |
 
 The gate also checks the usage and IO exit codes, five `eval` refusals,
 `test/ir/closure.lang` (`REFUSE_RUNTIME_CLOSURE`), `test/ir/tree.lang`
-(`REFUSE_RUNTIME_TREE`), `test/ir/entry.lang` (`REFUSE_ENTRY`),
+(`REFUSE_RUNTIME_TREE`), `test/ir/entry.lang` (positive `entry` lowering),
 `test/ir/bind-walk.lang`, `test/ir/unbounded.lang` and `test/ir/steps.lang`
 (`REFUSE_LOWER`), the `$memory` export on `test/ir/decode.lang`, the 15
 eval cases of `test/ir/spine.lang` (including `bindUp` and `bindSkip`) and
@@ -359,7 +433,9 @@ the absence of em-dashes and en-dashes in the kit.
   declared type.
 - A definition whose result is not `Nat`, `Flag`, `U256`, `Addr` or
   `Entry A` (for one of those four types) is not an entry. `ir`, `cost`
-  and `abi` skip it.
+  and `abi` skip it. A stateful module (section Stateful contracts) also
+  takes `Entry (Prod State (List Out))` and exports only its contract
+  entries.
 - `langc eval` stops after 20000000 steps (`EVAL_FUEL`) and stays
   budget-free (Q-S4-4 (a)). Every lowered Wasm entry has a static
   IR-step bound at most `IR_COST_LIMIT` (2^32 steps), enforced at entry

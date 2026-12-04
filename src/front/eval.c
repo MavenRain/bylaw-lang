@@ -1308,10 +1308,10 @@ static int kmap_cmp(const Value *a, const Value *b) {
 }
 
 /* mapGet V m k: the value at K, or the zero value of V. */
-static const Value *reduce_kmap_get(Machine *m, const Value *const *a, uint32_t n) {
+static const Value *reduce_kmap_get(Machine *m, uint32_t inst, const Value *const *a, uint32_t n) {
   const Value *out;
   uint32_t i;
-  if (blocked(m, a[1], OP_KMAP_GET, 0, 0, a, n, &out) || blocked(m, a[2], OP_KMAP_GET, 0, 0, a, n, &out))
+  if (blocked(m, a[1], OP_KMAP_GET, inst, 0, a, n, &out) || blocked(m, a[2], OP_KMAP_GET, inst, 0, a, n, &out))
     return out;
   if (!val_is(a[1], OP_KMAP_OF))
     return internal(m, "a mapGet of a value that is not a map");
@@ -1325,14 +1325,14 @@ static const Value *reduce_kmap_get(Machine *m, const Value *const *a, uint32_t 
 /* mapSet V m k v: the map with V at K. The keys stay in order and a zero
    value removes the key, so the form is canonical and conversion is
    structural. */
-static const Value *reduce_kmap_set(Machine *m, const Value *const *a, uint32_t n) {
+static const Value *reduce_kmap_set(Machine *m, uint32_t inst, const Value *const *a, uint32_t n) {
   const Value *map = a[1];
   const Value **items;
   const Value *out;
   uint32_t count = 0;
   uint32_t i;
   int placed;
-  if (blocked(m, map, OP_KMAP_SET, 0, 0, a, n, &out) || blocked(m, a[2], OP_KMAP_SET, 0, 0, a, n, &out) || blocked(m, a[3], OP_KMAP_SET, 0, 0, a, n, &out))
+  if (blocked(m, map, OP_KMAP_SET, inst, 0, a, n, &out) || blocked(m, a[2], OP_KMAP_SET, inst, 0, a, n, &out) || blocked(m, a[3], OP_KMAP_SET, inst, 0, a, n, &out))
     return out;
   if (!val_is(map, OP_KMAP_OF))
     return internal(m, "a mapSet of a value that is not a map");
@@ -1530,9 +1530,9 @@ static const Value *reduce_op(Machine *m, Op op, uint32_t inst, uint32_t field, 
   case OP_PROJ:
     return reduce_proj(m, inst, field, a, n);
   case OP_KMAP_GET:
-    return reduce_kmap_get(m, a, n);
+    return reduce_kmap_get(m, inst, a, n);
   case OP_KMAP_SET:
-    return reduce_kmap_set(m, a, n);
+    return reduce_kmap_set(m, inst, a, n);
   }
   return internal(m, "an unknown operation");
 }

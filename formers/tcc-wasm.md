@@ -46,7 +46,7 @@ compile time.
 F9: a lambda stays only as the direct function argument of an eliminator.
 When a function value must exist at run time, the lowering refuses it
 with `REFUSE_RUNTIME_CLOSURE`. Both refusals are HOST-LIMIT reasons, not
-defects. `docs/CAPABILITY.md` gives the reasons.
+defects. `docs/host/CAPABILITY.md` gives the reasons.
 
 F15: a domain family can take index parameters, for example
 `family Lot (size : Nat)`. A constructor takes the indices first
@@ -65,3 +65,9 @@ program reads the last verified link with `govEpoch`, `govRuleset` and
 `govParam`. On Wasm these readers read the governance slot at linear
 memory 0 to 2231 (`docs/host/README.md`, sections Governance and Wasm
 layout).
+
+The declarations `state State` and `def init : State` (S6 U5) are not
+type formers either. They make the program a stateful contract: on Wasm
+`State` lives in a persistent slot and each `Map K V` field in a
+persistent table of `MAP_CAP = 64` entries (`docs/host/README.md`,
+section Stateful contracts).

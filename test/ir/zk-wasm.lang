@@ -1,0 +1,21 @@
+-- S6 U3 (Q-S3-15 (a), Q-S6-5 (a)): scalar wrappers for bLSAG zkSignAt and
+-- zkVerifyAt lowering on Wasm (static and dynamic rings, bad lengths, bad images, Entry).
+def k0 : U256 := zkKey 0
+def k1 : U256 := zkKey 1
+def k2 : U256 := zkKey 2
+def p0 : G1 := ecMul g1Gen k0
+def p1 : G1 := ecMul g1Gen k1
+def ring1 : List G1 := cons p0 nil
+def ring2 : List G1 := cons p0 (cons p1 nil)
+def ring29 : List G1 := fold (fun (xs : List G1) => cons p0 xs) nil 29
+
+def signOk : Flag -> Flag := fun (f : Flag) => option flagNo (fun (s : List U256) => flagYes) (zkSignAt ring2 (flagIf f k0 k2) 7u 9u)
+def signC1 : Flag -> U256 := fun (f : Flag) => option 0u (fun (s : List U256) => fold (fun (h acc : U256) => h) 0u s) (zkSignAt ring2 (flagIf f k0 k1) 7u 9u)
+def signVerify : Flag -> Flag -> Flag := fun (goodKey goodMsg : Flag) => option flagNo (fun (sig : List U256) => zkVerifyAt ring2 7u (flagIf goodMsg 9u 8u) sig) (zkSignAt ring2 (flagIf goodKey k0 k2) 7u 9u)
+def signDynRing : Flag -> Flag := fun (nonEmpty : Flag) => option flagNo (fun (sig : List U256) => zkVerifyAt (flagIf nonEmpty ring1 nil) 7u 9u sig) (zkSignAt (flagIf nonEmpty ring1 nil) k0 7u 9u)
+def verifyBadLen : Flag -> Flag := fun (good : Flag) => option flagNo (fun (sig : List U256) => zkVerifyAt ring2 7u 9u (flagIf good sig (cons 1u sig))) (zkSignAt ring2 k0 7u 9u)
+def verifyShort : Flag -> Flag := fun (good : Flag) => option flagNo (fun (sig : List U256) => zkVerifyAt ring2 7u 9u (flagIf good sig (cons 1u nil))) (zkSignAt ring2 k0 7u 9u)
+def verifyOpenCtx : U256 -> Flag := fun (w : U256) => option flagNo (fun (sig : List U256) => zkVerifyAt ring2 w 9u sig) (zkSignAt ring2 k0 7u 9u)
+def verifyBadImg : Flag -> Flag := fun (zero : Flag) => zkVerifyAt ring2 7u 9u (cons 1u (cons 1u (cons 1u (cons (flagIf zero 0u 1u) (cons (flagIf zero 0u 1u) nil)))))
+def signRingOver : Flag -> Flag := fun (over : Flag) => option flagNo (fun (s : List U256) => flagYes) (zkSignAt (flagIf over ring29 ring1) k0 7u 9u)
+def entryVerify : Flag -> Entry Flag := fun (good : Flag) => ok (signVerify good flagYes)

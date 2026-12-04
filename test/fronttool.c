@@ -2,13 +2,17 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "front/blsag.h"
+#include "front/bn254.h"
 #include "front/check.h"
 #include "front/frost.h"
 #include "front/gov.h"
+#include "front/keccak.h"
 #include "front/lexer.h"
 #include "front/parser.h"
 #include "front/secp256k1.h"
 #include "front/sha256.h"
+#include "wasm_bn254.h"
 #include "wasm_frost.h"
 
 static int domain(const char *text, const char *want) {
@@ -923,11 +927,648 @@ static int frost_wasm_emit(const char *dir) {
   return ok;
 }
 
+
+/* S6 U1/U2 (D2, D3, D5, D6): assert BN254/bLSAG memory layout and emit bn254.wasm + vectors. */
+static int check_wb_layout(void) {
+  static const struct {
+    unsigned off;
+    unsigned len;
+    const char *name;
+  } RANGES[] = {
+    {WB_OFF_MOD_FP, WF_MOD_BYTES, "MOD_FP"},
+    {WB_OFF_MOD_FR, WF_MOD_BYTES, "MOD_FR"},
+    {WB_OFF_CURVE_B, 32u, "CURVE_B"},
+    {WB_OFF_G, 96u, "G"},
+    {WB_OFF_EXP_SQRT, 32u, "EXP_SQRT"},
+    {WB_OFF_EXP_INV, 32u, "EXP_INV"},
+    {WB_OFF_KEC_RC, 192u, "KEC_RC"},
+    {WB_OFF_BLSAG_TAG, 32u, "BLSAG_TAG"},
+    {WB_OFF_KEC_ST, 200u, "KEC_ST"},
+    {WB_OFF_KEC_IN, 64u, "KEC_IN"},
+    {WB_OFF_RED, 32u, "RED"},
+    {WB_OFF_OC, 128u, "OC"},
+    {WB_OFF_AFF, 96u, "AFF"},
+    {WB_OFF_ADD, 288u, "ADD"},
+    {WB_OFF_MUL, 192u, "MUL"},
+    {WB_OFF_HP, 256u, "HP"},
+    {WB_OFF_BK, 32u, "BK"},
+    {WB_OFF_CH, 32u, "CH"},
+    {WB_OFF_NC, 64u, "NC"},
+    {WB_OFF_LK, 288u, "LK"},
+    {WB_OFF_SG, 512u, "SG"},
+    {WB_OFF_HB, 1792u, "HB"},
+    {WB_OFF_CB, 896u, "CB"},
+    {WB_OFF_IO_A, 64u, "IO_A"},
+    {WB_OFF_IO_B, 64u, "IO_B"},
+    {WB_OFF_IO_K, 32u, "IO_K"},
+    {WB_OFF_IO_OUT, 64u, "IO_OUT"},
+    {WB_OFF_IO_W, 32u, "IO_W"},
+    {WB_OFF_IO_M, 32u, "IO_M"},
+    {WB_OFF_IO_RING, 1792u, "IO_RING"},
+    {WB_OFF_IO_SIG, 992u, "IO_SIG"},
+  };
+  unsigned prev_end = 0;
+  for (size_t i = 0; i < sizeof RANGES / sizeof RANGES[0]; i++) {
+    if ((RANGES[i].off & 7u) != 0 || RANGES[i].off != prev_end ||
+        RANGES[i].off + RANGES[i].len > WB_MEM_BYTES) {
+      fprintf(stderr, "FAIL wb layout %s\n", RANGES[i].name);
+      return 0;
+    }
+    prev_end = RANGES[i].off + RANGES[i].len;
+  }
+  if (WB_DATA_BYTES != 0x2B0u || WB_MEM_BYTES != 0x21B8u || WB_FUNC_COUNT != 17u ||
+      prev_end != WB_MEM_BYTES || WB_TEST_BASE != WF_MEM_BYTES ||
+      WB_TEST_BASE + WB_MEM_BYTES > 65536u) {
+    fprintf(stderr, "FAIL wb layout sizes\n");
+    return 0;
+  }
+  if (WB_FN_EC0_DOUBLE != 16u || WB_FN_EC0_ADD != 17u ||
+      WB_FN_EC0_MUL != 18u || WB_FN_EC0_EQ != 19u) {
+    fprintf(stderr, "FAIL wb ec0 aliases\n");
+    return 0;
+  }
+  if (WB_TEST_BASE + WB_OFF_IO_A != 0x3138u || WB_TEST_BASE + WB_OFF_IO_B != 0x3178u ||
+      WB_TEST_BASE + WB_OFF_IO_K != 0x31B8u || WB_TEST_BASE + WB_OFF_IO_OUT != 0x31D8u ||
+      WB_TEST_BASE + WB_OFF_IO_W != 0x3218u || WB_TEST_BASE + WB_OFF_IO_M != 0x3238u ||
+      WB_TEST_BASE + WB_OFF_IO_RING != 0x3258u || WB_TEST_BASE + WB_OFF_IO_SIG != 0x3958u) {
+    fprintf(stderr, "FAIL wb IO offsets\n");
+    return 0;
+  }
+  return 1;
+}
+
+static void u256_from_mod(U256 *out, const Modulus *m) {
+  for (unsigned i = 0; i < 4u; i++)
+    out->limb[i] = (uint64_t)m->w[2u * i] | ((uint64_t)m->w[2u * i + 1u] << 32);
+}
+
+static void word_be_bytes(unsigned char out[32], const U256 *x) {
+  for (unsigned i = 0; i < 32u; i++)
+    out[i] = (unsigned char)(x->limb[3u - i / 8u] >> (56u - 8u * (i % 8u)));
+}
+
+static void fprint_word_be(FILE *f, const U256 *x) {
+  unsigned char buf[32];
+  word_be_bytes(buf, x);
+  fprint_hex(f, buf, 32u);
+}
+
+static void bn254_hash2_c(U256 *out, const U256 *a, const U256 *b) {
+  unsigned char data[64];
+  unsigned char digest[32];
+  word_be_bytes(data, a);
+  word_be_bytes(data + 32u, b);
+  keccak256(data, sizeof data, digest);
+  for (unsigned k = 0; k < 4u; k++) {
+    out->limb[3u - k] = 0;
+    for (unsigned j = 0; j < 8u; j++)
+      out->limb[3u - k] = (out->limb[3u - k] << 8) | digest[8u * k + j];
+  }
+}
+
+static int emit_keccak_vec(FILE *vf, const U256 *a, const U256 *b) {
+  U256 d;
+  bn254_hash2_c(&d, a, b);
+  fputs("keccak ", vf);
+  fprint_word_be(vf, a);
+  fputc(' ', vf);
+  fprint_word_be(vf, b);
+  fputc(' ', vf);
+  fprint_word_be(vf, &d);
+  fputc('\n', vf);
+  return 1;
+}
+
+static int emit_reduce_vec(FILE *vf, const U256 *x) {
+  U256 o;
+  blsag_reduce(&o, x);
+  fputs("reduce ", vf);
+  fprint_word_be(vf, x);
+  fputc(' ', vf);
+  fprint_word_be(vf, &o);
+  fputc('\n', vf);
+  return 1;
+}
+
+static int emit_oncurve_vec(FILE *vf, const U256 *x, const U256 *y, int expect, const char *label) {
+  G1 pt;
+  int got = g1_from_words(&pt, x, y);
+  if (got != expect) {
+    fprintf(stderr, "FAIL C positive control oncurve %s: want %d got %d\n", label, expect, got);
+    return 0;
+  }
+  fputs("oncurve ", vf);
+  fprint_word_be(vf, x);
+  fputc(' ', vf);
+  fprint_word_be(vf, y);
+  fprintf(vf, " %d\n", expect);
+  return 1;
+}
+
+static int emit_add_vec(FILE *vf, const G1 *a, const G1 *b) {
+  G1 r;
+  U256 ax, ay, bx, by, rx, ry;
+  g1_add(&r, a, b);
+  g1_to_words(&ax, &ay, a);
+  g1_to_words(&bx, &by, b);
+  g1_to_words(&rx, &ry, &r);
+  fputs("add ", vf);
+  fprint_word_be(vf, &ax); fputc(' ', vf);
+  fprint_word_be(vf, &ay); fputc(' ', vf);
+  fprint_word_be(vf, &bx); fputc(' ', vf);
+  fprint_word_be(vf, &by); fputc(' ', vf);
+  fprint_word_be(vf, &rx); fputc(' ', vf);
+  fprint_word_be(vf, &ry); fputc('\n', vf);
+  return 1;
+}
+
+static int emit_mul_vec(FILE *vf, const G1 *p, const U256 *k) {
+  G1 r;
+  U256 px, py, rx, ry;
+  g1_mul(&r, p, k);
+  g1_to_words(&px, &py, p);
+  g1_to_words(&rx, &ry, &r);
+  fputs("mul ", vf);
+  fprint_word_be(vf, &px); fputc(' ', vf);
+  fprint_word_be(vf, &py); fputc(' ', vf);
+  fprint_word_be(vf, k);   fputc(' ', vf);
+  fprint_word_be(vf, &rx); fputc(' ', vf);
+  fprint_word_be(vf, &ry); fputc('\n', vf);
+  return 1;
+}
+
+static int emit_hp_vec(FILE *vf, const G1 *p, const U256 *w) {
+  G1 r;
+  uint32_t ctr = 0;
+  U256 px, py, rx, ry;
+  int found = blsag_hash_point_at(&r, &ctr, p, w);
+  g1_to_words(&px, &py, p);
+  if (found) {
+    g1_to_words(&rx, &ry, &r);
+  } else {
+    u256_from_u64(&rx, 0u);
+    u256_from_u64(&ry, 0u);
+  }
+  fputs("hp ", vf);
+  fprint_word_be(vf, &px); fputc(' ', vf);
+  fprint_word_be(vf, &py); fputc(' ', vf);
+  fprint_word_be(vf, w);   fputc(' ', vf);
+  fprint_word_be(vf, &rx); fputc(' ', vf);
+  fprint_word_be(vf, &ry);
+  fprintf(vf, " %d\n", found ? 1 : 0);
+  return 1;
+}
+
+static int word_eq_dec(const U256 *w, const char *want, const char *label) {
+  char buf[96];
+  word_text(WORD_U256, w, buf, sizeof buf);
+  if (strcmp(buf, want) != 0) {
+    fprintf(stderr, "FAIL C zk.lang self-check %s: want %s got %s\n", label, want, buf);
+    return 0;
+  }
+  return 1;
+}
+
+static void fprint_g1_be(FILE *vf, const G1 *p) {
+  U256 px, py;
+  g1_to_words(&px, &py, p);
+  fprint_word_be(vf, &px);
+  fputc(' ', vf);
+  fprint_word_be(vf, &py);
+}
+
+static void blsag_challenge_c(U256 *out, const U256 *d, const U256 *w, const U256 *m,
+                              const G1 *img, const G1 *l, const G1 *r) {
+  U256 pt[6];
+  g1_to_words(&pt[0], &pt[1], img);
+  g1_to_words(&pt[2], &pt[3], l);
+  g1_to_words(&pt[4], &pt[5], r);
+  bn254_hash2_c(out, &BLSAG_TAG, d);
+  bn254_hash2_c(out, out, w);
+  bn254_hash2_c(out, out, m);
+  for (unsigned i = 0; i < 6u; i++) bn254_hash2_c(out, out, &pt[i]);
+}
+
+static void blsag_nonce_c(U256 *out, const U256 *x, const U256 *d, const U256 *w,
+                          const U256 *m, uint32_t idx, uint32_t role) {
+  U256 t, k;
+  bn254_hash2_c(&t, &BLSAG_TAG, x);
+  bn254_hash2_c(&t, &t, d);
+  bn254_hash2_c(&t, &t, w);
+  bn254_hash2_c(&t, &t, m);
+  u256_from_u64(&k, idx);
+  bn254_hash2_c(&t, &t, &k);
+  u256_from_u64(&k, role);
+  bn254_hash2_c(&t, &t, &k);
+  blsag_reduce(out, &t);
+}
+
+static void blsag_link_c(U256 *next, const U256 *d, const U256 *w, const U256 *m,
+                         const G1 *img, const G1 *p, const G1 *h, const U256 *s, const U256 *c) {
+  static const G1 GEN = {{{1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}}, {{2u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}}};
+  G1 l, r, t;
+  g1_mul(&l, &GEN, s);
+  g1_mul(&t, p, c);
+  g1_add(&l, &l, &t);
+  g1_mul(&r, h, s);
+  g1_mul(&t, img, c);
+  g1_add(&r, &r, &t);
+  blsag_challenge_c(next, d, w, m, img, &l, &r);
+}
+
+static int emit_key_vec(FILE *vf, uint64_t idx) {
+  U256 iw, out;
+  u256_from_u64(&iw, idx);
+  blsag_key(&out, idx);
+  fputs("key ", vf);
+  fprint_word_be(vf, &iw); fputc(' ', vf);
+  fprint_word_be(vf, &out); fputc('\n', vf);
+  return 1;
+}
+
+static int emit_digest_vec(FILE *vf, const G1 *ring, uint32_t n) {
+  U256 out;
+  blsag_digest(&out, ring, n);
+  fprintf(vf, "digest %u", (unsigned)n);
+  for (uint32_t i = 0; i < n; i++) {
+    fputc(' ', vf);
+    fprint_g1_be(vf, &ring[i]);
+  }
+  fputc(' ', vf);
+  fprint_word_be(vf, &out);
+  fputc('\n', vf);
+  return 1;
+}
+
+static int emit_challenge_vec(FILE *vf, const U256 *d, const U256 *w, const U256 *m,
+                              const G1 *img, const G1 *l, const G1 *r) {
+  U256 out;
+  blsag_challenge_c(&out, d, w, m, img, l, r);
+  fputs("challenge ", vf);
+  fprint_word_be(vf, d); fputc(' ', vf);
+  fprint_word_be(vf, w); fputc(' ', vf);
+  fprint_word_be(vf, m); fputc(' ', vf);
+  fprint_g1_be(vf, img); fputc(' ', vf);
+  fprint_g1_be(vf, l); fputc(' ', vf);
+  fprint_g1_be(vf, r); fputc(' ', vf);
+  fprint_word_be(vf, &out); fputc('\n', vf);
+  return 1;
+}
+
+static int emit_nonce_vec(FILE *vf, const U256 *x, const U256 *d, const U256 *w,
+                          const U256 *m, uint32_t idx, uint32_t role) {
+  U256 out;
+  blsag_nonce_c(&out, x, d, w, m, idx, role);
+  fputs("nonce ", vf);
+  fprint_word_be(vf, x); fputc(' ', vf);
+  fprint_word_be(vf, d); fputc(' ', vf);
+  fprint_word_be(vf, w); fputc(' ', vf);
+  fprint_word_be(vf, m);
+  fprintf(vf, " %u %u ", (unsigned)idx, (unsigned)role);
+  fprint_word_be(vf, &out); fputc('\n', vf);
+  return 1;
+}
+
+static int emit_link_vec(FILE *vf, const U256 *d, const U256 *w, const U256 *m,
+                         const G1 *img, const G1 *p, const G1 *h, const U256 *s, const U256 *c,
+                         U256 *out_save) {
+  U256 out;
+  blsag_link_c(&out, d, w, m, img, p, h, s, c);
+  if (out_save != NULL) *out_save = out;
+  fputs("link ", vf);
+  fprint_word_be(vf, d); fputc(' ', vf);
+  fprint_word_be(vf, w); fputc(' ', vf);
+  fprint_word_be(vf, m); fputc(' ', vf);
+  fprint_g1_be(vf, img); fputc(' ', vf);
+  fprint_g1_be(vf, p); fputc(' ', vf);
+  fprint_g1_be(vf, h); fputc(' ', vf);
+  fprint_word_be(vf, s); fputc(' ', vf);
+  fprint_word_be(vf, c); fputc(' ', vf);
+  fprint_word_be(vf, &out); fputc('\n', vf);
+  return 1;
+}
+
+static int emit_sign_vec(FILE *vf, const G1 *ring, uint32_t n, uint32_t k_pts,
+                         const U256 *x, const U256 *w, const U256 *m,
+                         int expect_flag, U256 *sig_save, const char *label) {
+  U256 sig_buf[BLSAG_RING_MAX + 3u];
+  memset(sig_buf, 0, sizeof sig_buf);
+  int got = blsag_sign_at(sig_buf, ring, n, x, w, m);
+  if (got != expect_flag) {
+    fprintf(stderr, "FAIL C positive control sign %s: want %d got %d\n", label, expect_flag, got);
+    return 0;
+  }
+  if (expect_flag && sig_save != NULL) {
+    memcpy(sig_save, sig_buf, (size_t)(n + 3u) * sizeof(U256));
+  }
+  fprintf(vf, "sign %u %u ", (unsigned)n, (unsigned)k_pts);
+  fprint_word_be(vf, x); fputc(' ', vf);
+  fprint_word_be(vf, w); fputc(' ', vf);
+  fprint_word_be(vf, m);
+  for (uint32_t i = 0; i < k_pts; i++) {
+    fputc(' ', vf);
+    fprint_g1_be(vf, &ring[i]);
+  }
+  fprintf(vf, " %d", expect_flag);
+  if (expect_flag) {
+    for (uint32_t i = 0; i < n + 3u; i++) {
+      fputc(' ', vf);
+      fprint_word_be(vf, &sig_buf[i]);
+    }
+  }
+  fputc('\n', vf);
+  return 1;
+}
+
+static int emit_blsag_verify_vec(FILE *vf, const G1 *ring, uint32_t n, uint32_t k_pts,
+                           const U256 *w, const U256 *m, const U256 *sig,
+                           BlsagVerdict expect, const char *label) {
+  BlsagVerdict got = blsag_verify_at(ring, n, w, m, sig);
+  if (got != expect) {
+    fprintf(stderr, "FAIL C positive control verify %s: want %d got %d\n",
+            label, (int)expect, (int)got);
+    return 0;
+  }
+  uint32_t sig_words = (n == 0u || n > BLSAG_RING_MAX) ? 3u : (n + 3u);
+  fprintf(vf, "verify %u %u ", (unsigned)n, (unsigned)k_pts);
+  fprint_word_be(vf, w); fputc(' ', vf);
+  fprint_word_be(vf, m);
+  for (uint32_t i = 0; i < k_pts; i++) {
+    fputc(' ', vf);
+    fprint_g1_be(vf, &ring[i]);
+  }
+  for (uint32_t i = 0; i < sig_words; i++) {
+    fputc(' ', vf);
+    fprint_word_be(vf, &sig[i]);
+  }
+  fprintf(vf, " %d\n", (int)expect);
+  return 1;
+}
+
+static int bn254_wasm_emit(const char *dir) {
+  char path[1024];
+  FILE *wf = NULL;
+  FILE *vf = NULL;
+  U256 w0, w1, w2, w3, w5, w7, wmax, wp, wr, wrm1, wrp1, w5rp3, wpm2, wpp2, wa, wb;
+  G1 pt_inf, pt_g, pt_neg_g, pt_2g;
+  int ok = 1;
+
+  if (!check_wb_layout()) return 0;
+
+  if ((size_t)snprintf(path, sizeof path, "%s/bn254.wasm", dir) >= sizeof path) {
+    fprintf(stderr, "FAIL path too long\n");
+    return 0;
+  }
+  wf = fopen(path, "wb");
+  if (wf == NULL) {
+    fprintf(stderr, "FAIL open %s\n", path);
+    return 0;
+  }
+  ok = wb_test_module(wf, stderr);
+  if (fclose(wf) != 0) ok = 0;
+  if (!ok) return 0;
+
+  if ((size_t)snprintf(path, sizeof path, "%s/bn254-vectors.txt", dir) >= sizeof path) {
+    fprintf(stderr, "FAIL path too long\n");
+    return 0;
+  }
+  vf = fopen(path, "w");
+  if (vf == NULL) {
+    fprintf(stderr, "FAIL open %s\n", path);
+    return 0;
+  }
+  fprintf(vf, "# io %u %u %u %u %u %u %u %u\n",
+          (unsigned)(WB_TEST_BASE + WB_OFF_IO_A),
+          (unsigned)(WB_TEST_BASE + WB_OFF_IO_B),
+          (unsigned)(WB_TEST_BASE + WB_OFF_IO_K),
+          (unsigned)(WB_TEST_BASE + WB_OFF_IO_OUT),
+          (unsigned)(WB_TEST_BASE + WB_OFF_IO_W),
+          (unsigned)(WB_TEST_BASE + WB_OFF_IO_M),
+          (unsigned)(WB_TEST_BASE + WB_OFF_IO_RING),
+          (unsigned)(WB_TEST_BASE + WB_OFF_IO_SIG));
+
+  u256_from_u64(&w0, 0u);
+  u256_from_u64(&w1, 1u);
+  u256_from_u64(&w2, 2u);
+  u256_from_u64(&w3, 3u);
+  u256_from_u64(&w5, 5u);
+  u256_from_u64(&w7, 7u);
+  wmax.limb[0] = ~0ull; wmax.limb[1] = ~0ull; wmax.limb[2] = ~0ull; wmax.limb[3] = ~0ull;
+  u256_from_mod(&wp, &BN254_FP);
+  u256_from_mod(&wr, &BN254_FR);
+  u256_sub(&wrm1, &wr, &w1);
+  ok &= u256_add(&wrp1, &wr, &w1);
+  w5rp3 = wr;
+  ok &= u256_scale_add(&w5rp3, 5u, 3u);
+  u256_sub(&wpm2, &wp, &w2);
+  ok &= u256_add(&wpp2, &wp, &w2);
+  u256_from_u64(&wa, 0x0123456789abcdefull);
+  u256_from_u64(&wb, 0xfedcba9876543210ull);
+
+  ok &= g1_from_words(&pt_inf, &w0, &w0);
+  ok &= g1_from_words(&pt_g, &w1, &w2);
+  ok &= g1_from_words(&pt_neg_g, &w1, &wpm2);
+  g1_add(&pt_2g, &pt_g, &pt_g);
+
+  /* 6 Keccak-256 hash2 vectors. */
+  ok &= emit_keccak_vec(vf, &w0, &w0);
+  ok &= emit_keccak_vec(vf, &w1, &w2);
+  ok &= emit_keccak_vec(vf, &wmax, &wmax);
+  ok &= emit_keccak_vec(vf, &BLSAG_TAG, &w7);
+  ok &= emit_keccak_vec(vf, &wa, &wb);
+  ok &= emit_keccak_vec(vf, &wp, &wr);
+
+  /* 6 blsag_reduce vectors. */
+  ok &= emit_reduce_vec(vf, &w0);
+  ok &= emit_reduce_vec(vf, &wrm1);
+  ok &= emit_reduce_vec(vf, &wr);
+  ok &= emit_reduce_vec(vf, &wrp1);
+  ok &= emit_reduce_vec(vf, &w5rp3);
+  ok &= emit_reduce_vec(vf, &wmax);
+
+  /* 8 on_curve vectors (3 valid, 5 refusals). */
+  ok &= emit_oncurve_vec(vf, &w0, &w0, 1, "inf");
+  ok &= emit_oncurve_vec(vf, &w1, &w2, 1, "G");
+  ok &= emit_oncurve_vec(vf, &w1, &wpm2, 1, "-G");
+  ok &= emit_oncurve_vec(vf, &w1, &w3, 0, "off (1,3)");
+  ok &= emit_oncurve_vec(vf, &w0, &w1, 0, "off (0,1)");
+  ok &= emit_oncurve_vec(vf, &wp, &w2, 0, "x == p");
+  ok &= emit_oncurve_vec(vf, &w1, &wpp2, 0, "y == p+2");
+  ok &= emit_oncurve_vec(vf, &wmax, &wmax, 0, "max");
+
+  /* 6 G1 add vectors. */
+  ok &= emit_add_vec(vf, &pt_g, &pt_g);
+  ok &= emit_add_vec(vf, &pt_g, &pt_neg_g);
+  ok &= emit_add_vec(vf, &pt_inf, &pt_g);
+  ok &= emit_add_vec(vf, &pt_g, &pt_inf);
+  ok &= emit_add_vec(vf, &pt_inf, &pt_inf);
+  ok &= emit_add_vec(vf, &pt_2g, &pt_g);
+
+  /* 9 G1 mul vectors. */
+  ok &= emit_mul_vec(vf, &pt_g, &w0);
+  ok &= emit_mul_vec(vf, &pt_g, &w1);
+  ok &= emit_mul_vec(vf, &pt_g, &w2);
+  ok &= emit_mul_vec(vf, &pt_g, &w3);
+  ok &= emit_mul_vec(vf, &pt_g, &wrm1);
+  ok &= emit_mul_vec(vf, &pt_g, &wr);
+  ok &= emit_mul_vec(vf, &pt_g, &wrp1);
+  ok &= emit_mul_vec(vf, &pt_g, &wmax);
+  ok &= emit_mul_vec(vf, &pt_inf, &w5);
+
+  /* 5 hp_at vectors. */
+  ok &= emit_hp_vec(vf, &pt_g, &w0);
+  ok &= emit_hp_vec(vf, &pt_g, &w1);
+  ok &= emit_hp_vec(vf, &pt_inf, &w0);
+  ok &= emit_hp_vec(vf, &pt_2g, &w7);
+  ok &= emit_hp_vec(vf, &pt_g, &wmax);
+
+  /* S6 U2: 41 C-controlled bLSAG vectors (18 refusals). */
+  {
+    U256 keys[BLSAG_RING_MAX];
+    G1 ring28[BLSAG_RING_MAX];
+    G1 ring2_swap[2];
+    G1 h0, h1, img_a;
+    U256 w6, w9, w10, w11, w13, w100, w200;
+    U256 d2, c2_a, c3_a;
+    U256 sig1[4], sig2[5], sig4[7], sig28[31], bad_sig[5], short_sig[4], pad_sig[3];
+    uint32_t ctr = 0;
+
+    u256_from_u64(&w6, 6u);
+    u256_from_u64(&w9, 9u);
+    u256_from_u64(&w10, 10u);
+    u256_from_u64(&w11, 11u);
+    u256_from_u64(&w13, 13u);
+    u256_from_u64(&w100, 100u);
+    u256_from_u64(&w200, 200u);
+
+    for (uint32_t i = 0; i < BLSAG_RING_MAX; i++) {
+      blsag_key(&keys[i], i);
+      g1_mul(&ring28[i], &pt_g, &keys[i]);
+    }
+    /* C self-check against test/restrict/zk.lang lines 14-16 (k0Row..k2Row). */
+    ok &= word_eq_dec(&keys[0],
+        "15083935376438658469273337099243728651644835498562697954037268925123139172862u", "k0Row");
+    ok &= word_eq_dec(&keys[1],
+        "1689986740603048180767712434556777272610696992813169008045352595718737410640u", "k1Row");
+    ok &= word_eq_dec(&keys[2],
+        "9164318949849171497250571870979521311949336642794713248783618994817639871809u", "k2Row");
+
+    /* 5 key vectors. */
+    ok &= emit_key_vec(vf, 0u);
+    ok &= emit_key_vec(vf, 1u);
+    ok &= emit_key_vec(vf, 2u);
+    ok &= emit_key_vec(vf, 27u);
+    ok &= emit_key_vec(vf, (1ull << 32) + 5ull);
+
+    /* 4 digest vectors. */
+    ok &= emit_digest_vec(vf, ring28, 1u);
+    ok &= emit_digest_vec(vf, ring28, 2u);
+    ok &= emit_digest_vec(vf, ring28, 4u);
+    ok &= emit_digest_vec(vf, ring28, 28u);
+
+    blsag_digest(&d2, ring28, 2u);
+    ok &= blsag_hash_point_at(&h0, &ctr, &ring28[0], &w7);
+    ok &= blsag_hash_point_at(&h1, &ctr, &ring28[1], &w7);
+    g1_mul(&img_a, &h0, &keys[0]);
+
+    /* 2 challenge vectors. */
+    ok &= emit_challenge_vec(vf, &d2, &w7, &w9, &img_a, &ring28[0], &ring28[1]);
+    ok &= emit_challenge_vec(vf, &wmax, &w0, &wr, &pt_g, &pt_inf, &pt_neg_g);
+
+    /* 2 nonce vectors (role 2 and role 3). */
+    ok &= emit_nonce_vec(vf, &keys[0], &d2, &w7, &w9, 0u, 2u);
+    ok &= emit_nonce_vec(vf, &keys[0], &d2, &w7, &w9, 1u, 3u);
+
+    /* 4 sign-ok vectors (n = 1, 2 sigA, 4, 28). */
+    ok &= emit_sign_vec(vf, ring28, 1u, 1u, &keys[0], &w7, &w9, 1, sig1, "sign n=1");
+    ok &= emit_sign_vec(vf, ring28, 2u, 2u, &keys[0], &w7, &w9, 1, sig2, "sign n=2 sigA");
+    /* C self-check against test/restrict/zk.lang lines 35-37 (c1A, s0A, s1A). */
+    ok &= word_eq_dec(&sig2[0],
+        "111250360150367192514524703725406964096579597928314894319065368664538860152213u", "c1A");
+    ok &= word_eq_dec(&sig2[1],
+        "487876388501998621893398799031344768515190377771037860356983027123819003245u", "s0A");
+    ok &= word_eq_dec(&sig2[2],
+        "12622430258850586965072860185789896548722074639506091357067284564128291044078u", "s1A");
+    ok &= emit_sign_vec(vf, ring28, 4u, 4u, &keys[3], &w11, &w13, 1, sig4, "sign n=4");
+    ok &= emit_sign_vec(vf, ring28, 28u, 28u, &keys[13], &w100, &w200, 1, sig28, "sign n=28");
+
+    /* 2 link vectors (sigA chain; verify c1A >= r and chain closes in C). */
+    if (u256_cmp(&sig2[0], &wr) < 0) {
+      fprintf(stderr, "FAIL C self-check c1A < r\n");
+      ok = 0;
+    }
+    ok &= emit_link_vec(vf, &d2, &w7, &w9, &img_a, &ring28[0], &h0, &sig2[1], &sig2[0], &c2_a);
+    ok &= emit_link_vec(vf, &d2, &w7, &w9, &img_a, &ring28[1], &h1, &sig2[2], &c2_a, &c3_a);
+    if (u256_cmp(&c3_a, &sig2[0]) != 0) {
+      fprintf(stderr, "FAIL C link_c chain mismatch\n");
+      ok = 0;
+    }
+
+    /* 6 sign-fail vectors (6 refusals). */
+    ok &= emit_sign_vec(vf, ring28, 2u, 2u, &keys[2], &w7, &w9, 0, NULL, "signer not in ring");
+    ok &= emit_sign_vec(vf, ring28, 2u, 2u, &w0, &w7, &w9, 0, NULL, "x == 0");
+    ok &= emit_sign_vec(vf, ring28, 2u, 2u, &wr, &w7, &w9, 0, NULL, "x == r");
+    ok &= emit_sign_vec(vf, ring28, 2u, 2u, &wmax, &w7, &w9, 0, NULL, "x == 2^256-1");
+    ok &= emit_sign_vec(vf, ring28, 0u, 0u, &keys[0], &w7, &w9, 0, NULL, "n == 0");
+    ok &= emit_sign_vec(vf, ring28, 29u, 28u, &keys[0], &w7, &w9, 0, NULL, "n == 29");
+
+    /* 4 verify-accept vectors. */
+    ok &= emit_blsag_verify_vec(vf, ring28, 1u, 1u, &w7, &w9, sig1, BLSAG_ACCEPT, "verify n=1");
+    ok &= emit_blsag_verify_vec(vf, ring28, 2u, 2u, &w7, &w9, sig2, BLSAG_ACCEPT, "verify n=2");
+    ok &= emit_blsag_verify_vec(vf, ring28, 4u, 4u, &w11, &w13, sig4, BLSAG_ACCEPT, "verify n=4");
+    ok &= emit_blsag_verify_vec(vf, ring28, 28u, 28u, &w100, &w200, sig28, BLSAG_ACCEPT, "verify n=28");
+
+    /* 8 verify-reject vectors (verdict 0, 8 refusals). */
+    ok &= emit_blsag_verify_vec(vf, ring28, 2u, 2u, &w7, &w10, sig2, BLSAG_REJECT, "m + 1");
+    ok &= emit_blsag_verify_vec(vf, ring28, 2u, 2u, &w6, &w9, sig2, BLSAG_REJECT, "w - 1");
+    ring2_swap[0] = ring28[1];
+    ring2_swap[1] = ring28[0];
+    ok &= emit_blsag_verify_vec(vf, ring2_swap, 2u, 2u, &w7, &w9, sig2, BLSAG_REJECT, "ring swap");
+    short_sig[0] = sig2[0];
+    short_sig[1] = sig2[1];
+    short_sig[2] = sig2[3];
+    short_sig[3] = sig2[4];
+    ok &= emit_blsag_verify_vec(vf, ring28, 1u, 1u, &w7, &w9, short_sig, BLSAG_REJECT, "ring len");
+    memcpy(bad_sig, sig2, sizeof bad_sig);
+    ok &= u256_add(&bad_sig[0], &sig2[0], &w1);
+    ok &= emit_blsag_verify_vec(vf, ring28, 2u, 2u, &w7, &w9, bad_sig, BLSAG_REJECT, "c1 + 1");
+    memcpy(bad_sig, sig2, sizeof bad_sig);
+    bad_sig[1] = wr;
+    ok &= emit_blsag_verify_vec(vf, ring28, 2u, 2u, &w7, &w9, bad_sig, BLSAG_REJECT, "s0 == r");
+    memcpy(bad_sig, sig2, sizeof bad_sig);
+    bad_sig[2] = wmax;
+    ok &= emit_blsag_verify_vec(vf, ring28, 2u, 2u, &w7, &w9, bad_sig, BLSAG_REJECT, "s1 == max");
+    memcpy(bad_sig, sig2, sizeof bad_sig);
+    bad_sig[3] = w0;
+    bad_sig[4] = w0;
+    ok &= emit_blsag_verify_vec(vf, ring28, 2u, 2u, &w7, &w9, bad_sig, BLSAG_REJECT, "img inf");
+
+    /* 4 verify-trap vectors (verdict 2, 4 refusals). */
+    memcpy(bad_sig, sig2, sizeof bad_sig);
+    bad_sig[3] = w1;
+    bad_sig[4] = w1;
+    ok &= emit_blsag_verify_vec(vf, ring28, 2u, 2u, &w7, &w9, bad_sig, BLSAG_TRAP, "img (1,1)");
+    memcpy(bad_sig, sig2, sizeof bad_sig);
+    bad_sig[3] = wp;
+    ok &= emit_blsag_verify_vec(vf, ring28, 2u, 2u, &w7, &w9, bad_sig, BLSAG_TRAP, "img x == p");
+    pad_sig[0] = w0;
+    pad_sig[1] = w0;
+    pad_sig[2] = w0;
+    ok &= emit_blsag_verify_vec(vf, ring28, 0u, 0u, &w7, &w9, pad_sig, BLSAG_TRAP, "verify n=0");
+    ok &= emit_blsag_verify_vec(vf, ring28, 29u, 28u, &w7, &w9, pad_sig, BLSAG_TRAP, "verify n=29");
+  }
+
+  if (fclose(vf) != 0) ok = 0;
+  return ok;
+}
+
 int main(int argc, char **argv) {
   if (argc == 3 && strcmp(argv[1], "--frost-wasm") == 0)
     return frost_wasm_emit(argv[2]) ? 0 : 1;
+  if (argc == 3 && strcmp(argv[1], "--bn254-wasm") == 0)
+    return bn254_wasm_emit(argv[2]) ? 0 : 1;
   if (argc != 1) {
-    fprintf(stderr, "usage: fronttool [--frost-wasm DIR]\n");
+    fprintf(stderr, "usage: fronttool [--frost-wasm DIR | --bn254-wasm DIR]\n");
     return 2;
   }
   int ok = 1;
@@ -954,5 +1595,6 @@ int main(int argc, char **argv) {
   ok &= frost_tests();
   ok &= check_wf_layout();
   ok &= check_amend_layout();
+  ok &= check_wb_layout();
   return ok ? 0 : 1;
 }

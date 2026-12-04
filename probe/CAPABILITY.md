@@ -42,17 +42,20 @@ below. An answer sets the status of a former in `formers/tcc-wasm.md`.
 |---|---|---|
 | Check | `build/langc check FILE` | `ok` and exit 0 (L23; each of the 10 examples, L27-63); a refusal is exit 1 and `langc: CODE: ...` |
 | Print normal form | `build/langc eval FILE NAME [ARGS]` | the value, exit 0 (`square 7` gives 49, L67); a missing argument is `EVAL_ARGS`, exit 2 (L76-78) |
-| Build | `build/langc build FILE -o OUT [--runtime] [--meter]` | a Wasm module, exit 0 (at 0020ab5: 1366 bytes for `examples/entries.lang`, L92; `--runtime` gives the same bytes, L104-109; since S4: `--meter` adds `$steps`, modules import `env.budget_left` and export `NAME$cost`, 2530 bytes plain for 14 entries) |
-| Run | `node test/run-wasm.mjs [--budget N] WASM NAME[@KIND] ARGS` | the result of the export (`square 7` gives 49, L110; since S4: `--budget N` tests status 2 `underfunded NEED` and `--costs WASM` checks `NAME$cost` globals) |
+| Build | `build/langc build FILE -o OUT [--runtime] [--meter]` | a Wasm module, exit 0 (at 0020ab5: 1366 bytes for `examples/entries.lang`, L92; `--runtime` gives the same bytes, L104-109; since S4: `--meter` adds `$steps`, modules import `env.budget_left` and export `NAME$cost`, 2530 bytes plain for 14 entries; since S5: governed modules add Section 11 data and `amend`/`amend_buf`/`amend$cost`; since S6: crypto ops lower via `src/wasm_bn254.c`, and stateful contracts with `state State` + `def init : State` export only their contract entries plus `amend`, `env_buf` and `out_buf`) |
+| Run | `node test/run-wasm.mjs [--budget N] WASM NAME[@KIND] ARGS` | the result of the export (`square 7` gives 49, L110; since S4: `--budget N` tests status 2 `underfunded NEED` and `--costs WASM` checks `NAME$cost` globals; since S5: `--frost` and `--amend`; since S6: `--bn254`, `--erc3643` and `--state-to-lang`) |
 
 - `build/langc ir FILE` prints the lowered functions (L80-84). `build/langc
-  abi FILE` prints one entry name on each line (L86-90). Since S2 to S4,
-  `langc` also provides `cost` (`NAME steps=S heap=H depth=D`),
-  `obligations` and `scan`.
+  abi FILE` prints one IR entry name on each line (L86-90; since S5/S6
+  it omits non-IR `amend`, and for a stateful contract prints only its
+  contract entries). Since S2 to S6, `langc` also provides `cost`
+  (`NAME steps=S heap=H depth=D`, where `D` is 1 or the exact static
+  crypto call depth, plus `amend` for governed modules), `obligations`,
+  `scan` and `frost` (S5).
 - No arguments: `USAGE`, exit 2; at 0020ab5 usage listed `check`, `eval`,
-  `ir`, `abi` and `build` (L14-22), and since S4 it lists all eight
-  subcommands (`check`, `eval`, `ir`, `cost`, `abi`, `build`,
-  `obligations` and `scan`).
+  `ir`, `abi` and `build` (L14-22), since S4 eight subcommands, and
+  since S5 all nine subcommands (`check`, `eval`, `ir`, `cost`, `abi`,
+  `build`, `obligations`, `scan` and `frost`).
 - Not in this host (each `USAGE`, exit 2): `check --json` (L137), `--kit`
   (L146), `explain` (L155), `sim` (L164). There is no `run` verb.
 
@@ -165,3 +168,11 @@ No command lists the axioms. A program cannot declare one:
    `constitution` and `amendment` declarations, `REFUSE_GOV`, the C
    FROST verifier and the zero-trap Wasm verifier with the `amend`
    export (`docs/host/README.md`, section Governance).
+7. Since S6, the 11 G1, `hash`, EC and zk operations lower to zero-trap
+   Wasm MVP code (`src/wasm_bn254.c`) with weighted `fe_mul` and
+   `keccak_perm` ticks and exact static call depth; run-time `entry`
+   elimination and bounded `Map K V` lower via scratch overlay nodes;
+   and opt-in stateful contracts (`state State` and `def init : State`)
+   add persistent `State` and `MAP_CAP = 64` tables with `env_buf` and
+   `out_buf` globals (`examples/erc3643.lang` exports all 8 section 5
+   entries; `docs/host/README.md`, section Stateful contracts).

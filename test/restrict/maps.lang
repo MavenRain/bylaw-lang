@@ -15,3 +15,5 @@ def lawGetOther : Eq Nat (mapGet (mapSet m1 8 6) 3) (mapGet m1 3) := refl
 def lawHit : Eq Nat (mapGet m1 3) 4 := refl
 def lawFlagMiss : Eq Flag (mapGet fm 2) flagNo := refl
 def lawAddrMiss : Eq U256 (mapGet aMap 0x00000000000000000000000000000000000000aa) 0u := refl
+def probe : (k : Nat) -> Nat := fun (k : Nat) => mapGet m1 k
+def aProbe : (a : Addr) -> U256 := fun (a : Addr) => mapGet aMap a

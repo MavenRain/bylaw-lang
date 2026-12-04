@@ -14,6 +14,8 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "front/bn254.h"
+
 typedef struct {
   unsigned char *p;
   size_t len;
@@ -163,6 +165,8 @@ int wf_types(WfBuf *b);
 unsigned wf_func_type(unsigned k, unsigned type_base);
 /* Append WF_FUNC_COUNT size-prefixed code entries to B. Returns 1 on ok. */
 int wf_code(WfBuf *b, uint32_t func_base, uint32_t type_base, uint32_t mem_base);
+/* Fill a 136-byte Montgomery modulus record at DST for M; optional R mod M in ONE_OUT. */
+void wf_fill_mod_record(unsigned char *dst, const Modulus *m, Fe *one_out);
 /* Fill OUT with the constant data blob placed at mem_base. Returns 1 on ok. */
 int wf_data(unsigned char out[WF_DATA_BYTES]);
 /* Write a standalone test Wasm module (exports memory, sha256, frost_verify). */
